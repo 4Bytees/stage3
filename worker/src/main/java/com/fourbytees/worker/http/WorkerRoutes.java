@@ -1,0 +1,323 @@
+package com.fourbytees.worker.http;
+
+import com.fourbytees.common.constants.SystemConstants;
+import com.fourbytees.common.model.LedgerEntry;
+import com.fourbytees.common.node.NodeIdentity;
+import com.fourbytees.common.node.TaskIds;
+import com.fourbytees.common.node.TaskLedger;
+import com.fourbytees.common.jms.JmsSupplier;
+import com.fourbytees.common.spi.ClusterInfo;
+import com.fourbytees.common.spi.Coordination;
+import com.fourbytees.common.spi.DocumentStore;
+import com.fourbytees.common.spi.IndexBackend;
+import com.fourbytees.indexing.http.IndexHandlers;
+import com.fourbytees.indexing.service.IndexRebuilder;
+import com.fourbytees.indexing.service.IndexingOrchestrator;
+import com.fourbytees.ingestion.http.IngestionHandlers;
+import com.fourbytees.ingestion.outbox.OutboxService;
+import com.fourbytees.ingestion.queue.CrawlTaskQueue;
+import com.fourbytees.search.http.SearchHandlers;
+import com.fourbytees.search.role.SearchRole;
+import com.fourbytees.worker.config.WorkerConfig;
+import com.fourbytees.worker.role.RoleManager;
+import com.google.gson.Gson;
+import io.javalin.Javalin;
+import io.javalin.http.Context;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+public class WorkerRoutes {
+    private static final Logger log = LoggerFactory.getLogger(WorkerRoutes.class);
+    private static final String ATTR_START = "t0";
+    private static final String HEADER_REQUEST_ID = "X-Request-Id";
+    private static final String HEADER_NODE_ID = "X-Node-Id";
+
+    private final WorkerConfig config;
+    private final NodeIdentity identity;
+    private final Coordination coordination;
+    private final RoleManager roles;
+    private final TaskLedger ledger;
+    private final CrawlTaskQueue queue;
+    private final DocumentStore documents;
+    private final OutboxService outbox;
+    private final IndexingOrchestrator orchestrator;
+    private final IndexRebuilder rebuilder;
+    private final IndexBackend backend;
+    private final SearchRole searchRole;
+    private final JmsSupplier jms;
+    private final Gson gson = new Gson();
+
+    public WorkerRoutes(WorkerConfig config, NodeIdentity identity, Coordination coordination, RoleManager roles,
+                        TaskLedger ledger, CrawlTaskQueue queue, DocumentStore documents, OutboxService outbox,
+                        IndexingOrchestrator orchestrator, IndexRebuilder rebuilder, IndexBackend backend,
+                        SearchRole searchRole, JmsSupplier jms) {
+        this.config = config;
+        this.identity = identity;
+        this.coordination = coordination;
+        this.roles = roles;
+        this.ledger = ledger;
+        this.queue = queue;
+        this.documents = documents;
+        this.outbox = outbox;
+        this.orchestrator = orchestrator;
+        this.rebuilder = rebuilder;
+        this.backend = backend;
+        this.searchRole = searchRole;
+        this.jms = jms;
+    }
+
+    public void register(Javalin app) {
+        app.before(this::beforeRequest);
+        app.after(this::afterRequest);
+
+        IngestionHandlers ingest = new IngestionHandlers(queue, documents, outbox,
+                () -> roles.isActive(SystemConstants.ROLE_CRAWL));
+        app.post("/ingest/{id}", ingest::ingest);
+        app.get("/ingest/status/{id}", ingest::status);
+        app.get("/ingest/list", ingest::list);
+        app.get("/ingest/tasks", ingest::tasks);
+
+        SearchHandlers search = new SearchHandlers(backend::reader, () -> roles.isActive(SystemConstants.ROLE_SEARCH));
+        app.get("/search", ctx -> {
+            searchRole.countRequest();
+            search.search(ctx);
+        });
+        app.get("/search/filters", search::filters);
+        app.get("/books/{id}", search::bookById);
+
+        IndexHandlers index = new IndexHandlers(orchestrator, backend::writer, rebuilder,
+                () -> roles.isActive(SystemConstants.ROLE_INDEX));
+        app.post("/internal/index/update/{id}", index::updateSingle);
+        app.post("/internal/index/rebuild", index::rebuildAll);
+        app.get("/internal/index/status", index::status);
+
+        app.get("/health", this::health);
+        app.get("/ready", this::ready);
+        app.get("/whoami", this::whoami);
+        app.get("/status", this::status);
+        app.get("/internal/roles", this::getRoles);
+        app.post("/internal/roles", this::setRoles);
+        app.put("/internal/roles", this::setRoles);
+        app.get("/internal/cluster", ctx -> json(ctx, 200, cluster()));
+        app.get("/internal/ledger", this::ledgerList);
+        app.get("/internal/ledger/matrix", this::ledgerMatrix);
+    }
+
+    private void beforeRequest(Context ctx) {
+        String requestId = ctx.header(HEADER_REQUEST_ID);
+        if (requestId == null || requestId.isBlank() || requestId.length() > 80) {
+            requestId = TaskIds.newRequestId();
+        }
+        MDC.put("requestId", requestId);
+        ctx.attribute(ATTR_START, System.nanoTime());
+        ctx.header(HEADER_REQUEST_ID, requestId);
+        ctx.header(HEADER_NODE_ID, identity.nodeId());
+    }
+
+    private void afterRequest(Context ctx) {
+        try {
+            Long t0 = ctx.attribute(ATTR_START);
+            long ms = t0 == null ? -1 : (System.nanoTime() - t0) / 1_000_000;
+            String path = ctx.path();
+            if (!path.equals("/health") && !path.equals("/ready")) {
+                log.info("HTTP {} {} -> {} in {}ms", ctx.method(), path, ctx.statusCode(), ms);
+            }
+            boolean traced = path.equals("/search") && (config.traceSearch || "1".equals(ctx.header("X-Trace")));
+            if (traced) {
+                String requestId = MDC.get("requestId");
+                try (TaskLedger.Scope scope = ledger.begin(SystemConstants.TASK_SEARCH, 0, "search-" + requestId)) {
+                    scope.detail("q=" + ctx.queryParam("q") + " status=" + ctx.statusCode() + " ms=" + ms);
+                }
+            }
+        } finally {
+            MDC.remove("requestId");
+        }
+    }
+
+    private void json(Context ctx, int status, Object body) {
+        ctx.status(status).contentType("application/json").result(gson.toJson(body));
+    }
+
+    private void health(Context ctx) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("service", "worker");
+        body.put("status", "running");
+        body.put("nodeId", identity.nodeId());
+        json(ctx, 200, body);
+    }
+
+    private void ready(Context ctx) {
+        Map<String, Object> checks = new LinkedHashMap<>();
+        boolean ready = true;
+        List<String> reasons = new ArrayList<>();
+
+        if (roles.isActive(SystemConstants.ROLE_SEARCH)) {
+            boolean healthy = backend.reader().isHealthy();
+            checks.put("indexBackendHealthy", healthy);
+            if (!healthy) {
+                ready = false;
+                reasons.add("index backend is not healthy");
+            }
+            long served = backend.reader().servedVersion();
+            long published = coordination.indexVersion().current();
+            checks.put("servedIndexVersion", served);
+            checks.put("publishedIndexVersion", published);
+            if (config.strictReady && served >= 0 && served < published) {
+                ready = false;
+                reasons.add("index version " + served + " is behind published version " + published);
+            }
+        }
+        checks.put("clusterSize", coordination.clusterInfo().size());
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ready", ready);
+        body.put("nodeId", identity.nodeId());
+        body.put("roles", roles.activeRoles());
+        body.put("checks", checks);
+        if (!ready) body.put("reasons", reasons);
+        json(ctx, ready ? 200 : 503, body);
+    }
+
+    private void whoami(Context ctx) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("nodeId", identity.nodeId());
+        body.put("hostname", identity.hostname());
+        body.put("address", identity.address());
+        body.put("pid", identity.pid());
+        body.put("port", config.port);
+        body.put("startedAt", identity.startedAt().toString());
+        body.put("uptimeSeconds", identity.uptimeSeconds());
+        body.put("java", NodeIdentity.javaRuntime());
+        body.put("roles", roles.activeRoles());
+        body.put("configuredRoles", config.initialRoles);
+        body.put("indexBackend", backend.name());
+        body.put("documentStore", documents.describe());
+        body.put("indexVersion", coordination.indexVersion().current());
+        body.put("tasksExecutedHere", ledger.executedHereByType());
+        body.put("crawlQueue", queue.stats());
+        body.put("cluster", cluster());
+        json(ctx, 200, body);
+    }
+
+    private void status(Context ctx) {
+        boolean healthy = backend.reader().isHealthy();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("service", "worker");
+        body.put("status", healthy ? "running" : "degraded");
+        body.put("nodeId", identity.nodeId());
+        body.put("index_status", healthy ? "connected" : "error");
+        body.put("active_index_version", coordination.indexVersion().current());
+        body.put("roles", roles.statuses());
+        json(ctx, 200, body);
+    }
+
+    private Map<String, Object> cluster() {
+        ClusterInfo info = coordination.clusterInfo();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("clusterName", info.clusterName());
+        body.put("size", info.size());
+        body.put("localMemberId", info.localMemberId());
+        List<Map<String, Object>> members = new ArrayList<>();
+        for (ClusterInfo.Member member : info.members()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("nodeId", member.nodeId());
+            m.put("address", member.address());
+            m.put("local", member.local());
+            members.add(m);
+        }
+        body.put("members", members);
+        return body;
+    }
+
+    private void getRoles(Context ctx) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("nodeId", identity.nodeId());
+        body.put("active", roles.activeRoles());
+        body.put("status", roles.statuses());
+        body.put("assignments", coordination.<String, String>map(SystemConstants.MAP_ROLE_ASSIGNMENTS).entries());
+        json(ctx, 200, body);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void setRoles(Context ctx) {
+        String rolesParam = ctx.queryParam("roles");
+        String target = ctx.queryParam("node");
+        Set<String> wanted = null;
+        if (rolesParam != null) {
+            wanted = RoleManager.parse(rolesParam);
+        } else if (ctx.body() != null && !ctx.body().isBlank()) {
+            try {
+                Map<String, Object> parsed = gson.fromJson(ctx.body(), Map.class);
+                Object list = parsed == null ? null : parsed.get("roles");
+                if (list instanceof List<?> items) {
+                    wanted = new TreeSet<>();
+                    for (Object item : items) wanted.add(String.valueOf(item).trim().toLowerCase());
+                }
+                if (target == null && parsed != null && parsed.get("node") != null) {
+                    target = String.valueOf(parsed.get("node"));
+                }
+            } catch (RuntimeException e) {
+                json(ctx, 400, Map.of("error", "Bad Request", "message", "Body must be JSON like {\"roles\":[\"crawl\"]}."));
+                return;
+            }
+        }
+        if (wanted == null) {
+            json(ctx, 400, Map.of("error", "Bad Request",
+                    "message", "Pass ?roles=crawl,index,search or a JSON body {\"roles\":[...]}."));
+            return;
+        }
+        try {
+            if (target == null || target.isBlank() || target.equals(identity.nodeId())) {
+                Set<String> active = roles.setRoles(wanted);
+                json(ctx, 200, Map.of("nodeId", identity.nodeId(), "active", active));
+            } else {
+                roles.assignTo(target, wanted);
+                json(ctx, 202, Map.of("node", target, "requested", wanted,
+                        "message", "Assignment written; the target node applies it when it sees the change."));
+            }
+        } catch (IllegalArgumentException e) {
+            json(ctx, 400, Map.of("error", "Bad Request", "message", e.getMessage()));
+        }
+    }
+
+    private void ledgerList(Context ctx) {
+        int limit = 100;
+        String raw = ctx.queryParam("limit");
+        if (raw != null && !raw.isBlank()) {
+            try {
+                limit = Math.max(1, Math.min(10_000, Integer.parseInt(raw.trim())));
+            } catch (NumberFormatException e) {
+                json(ctx, 400, Map.of("error", "Bad Request", "message", "Parameter 'limit' must be an integer."));
+                return;
+            }
+        }
+        List<LedgerEntry> entries = ledger.entries(ctx.queryParam("type"), ctx.queryParam("node"), limit);
+        json(ctx, 200, Map.of("count", entries.size(), "entries", entries));
+    }
+
+    private void ledgerMatrix(Context ctx) {
+        Map<String, Map<String, Integer>> matrix = new TreeMap<>();
+        Set<String> types = new TreeSet<>();
+        int total = 0;
+        for (LedgerEntry entry : ledger.entries(null, null, 0)) {
+            matrix.computeIfAbsent(entry.nodeId(), k -> new TreeMap<>()).merge(entry.type(), 1, Integer::sum);
+            types.add(entry.type());
+            total++;
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("types", types);
+        body.put("nodes", matrix.keySet());
+        body.put("matrix", matrix);
+        body.put("total", total);
+        json(ctx, 200, body);
+    }
+}

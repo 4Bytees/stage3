@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent><groupId>com.fourbytees</groupId><artifactId>stage_3</artifactId><version>1.0.0</version></parent>
+    <artifactId>worker</artifactId>
+    <dependencies>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>common</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>core-ingestion</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>core-indexing</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>core-search</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>index-local-sqlite</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>index-hazelcast</artifactId></dependency>
+        <dependency><groupId>io.javalin</groupId><artifactId>javalin</artifactId></dependency>
+        <dependency><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId></dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+    </dependencies>
+    <build>
+        <finalName>worker</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.5.1</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals><goal>shade</goal></goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <transformers>
+                                <!-- Merges META-INF/services so both index backends stay discoverable -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.fourbytees.worker.Main</mainClass>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

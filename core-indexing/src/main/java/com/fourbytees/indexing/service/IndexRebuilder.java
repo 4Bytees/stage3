@@ -1,0 +1,170 @@
+package com.fourbytees.indexing.service;
+
+import com.fourbytees.common.constants.SystemConstants;
+import com.fourbytees.common.node.TaskLedger;
+import com.fourbytees.common.spi.Coordination;
+import com.fourbytees.common.spi.DistributedLock;
+import com.fourbytees.common.spi.IndexVersion;
+import com.fourbytees.common.spi.IndexWriter;
+import com.fourbytees.common.spi.KeyValueStore;
+import com.fourbytees.common.spi.RebuildSession;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class IndexRebuilder {
+    private static final Logger log = LoggerFactory.getLogger(IndexRebuilder.class);
+
+    public interface BookSource {
+        List<Integer> listReadyBookIds() throws IOException;
+
+        ParsedBook parseBook(int bookId) throws Exception;
+    }
+
+    public record RebuildResult(int booksProcessed, double elapsedSeconds) {}
+
+    public static class RebuildInProgressException extends RuntimeException {
+        public RebuildInProgressException() {
+            super("An index rebuild is already in progress");
+        }
+    }
+
+    public static class RebuildFailedException extends Exception {
+        public RebuildFailedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    private final IndexWriter writer;
+    private final BookSource source;
+    private final int workerThreads;
+    private final ExecutorService executor;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final DistributedLock rebuildLock;
+    private final DistributedLock writerLock;
+    private final IndexVersion indexVersion;
+    private final KeyValueStore<Integer, String> bookState;
+    private final TaskLedger ledger;
+
+    public IndexRebuilder(IndexWriter writer, Coordination coordination, BookSource source, int workerThreads,
+                          long writerLeaseMs, long rebuildLeaseMs, TaskLedger ledger) {
+        this.writer = writer;
+        this.source = source;
+        this.workerThreads = Math.max(1, workerThreads);
+        this.rebuildLock = coordination.exclusiveLock(SystemConstants.LOCK_INDEX_REBUILD, rebuildLeaseMs);
+        this.writerLock = coordination.exclusiveLock(SystemConstants.LOCK_INDEX_WRITER, writerLeaseMs);
+        this.indexVersion = coordination.indexVersion();
+        this.bookState = coordination.map(SystemConstants.MAP_BOOK_STATE);
+        this.ledger = ledger;
+        AtomicInteger counter = new AtomicInteger();
+        this.executor = Executors.newFixedThreadPool(this.workerThreads, r -> {
+            Thread t = new Thread(r, "index-rebuild-" + counter.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    public RebuildResult rebuild() throws RebuildFailedException {
+        if (!running.compareAndSet(false, true)) {
+            throw new RebuildInProgressException();
+        }
+        boolean rebuildLockHeld = false;
+        RebuildSession session = null;
+        try (TaskLedger.Scope scope = ledger.begin(SystemConstants.TASK_INDEX, 0)) {
+            scope.detail("full rebuild");
+            try {
+                rebuildLockHeld = rebuildLock.tryLock();
+                if (!rebuildLockHeld) {
+                    scope.discard();
+                    throw new RebuildInProgressException();
+                }
+                long start = System.nanoTime();
+                session = writer.beginRebuild();
+                Set<Integer> indexed = new HashSet<>();
+                indexInto(session, source.listReadyBookIds(), indexed);
+
+                long newVersion;
+                writerLock.lock();
+                try {
+                    List<Integer> late = new ArrayList<>();
+                    for (int bookId : source.listReadyBookIds()) {
+                        if (!indexed.contains(bookId)) late.add(bookId);
+                    }
+                    indexInto(session, late, indexed);
+                    session.commit();
+                    session = null;
+                    newVersion = indexVersion.increment();
+                } finally {
+                    IndexingOrchestrator.unlockQuietly(writerLock);
+                }
+                for (int bookId : indexed) {
+                    bookState.put(bookId, SystemConstants.STATE_INDEXED);
+                }
+                double seconds = (System.nanoTime() - start) / 1_000_000_000.0;
+                scope.detail("books=" + indexed.size() + " version=" + newVersion);
+                log.info("Index rebuilt with {} books. Published version: {}.", indexed.size(), newVersion);
+                return new RebuildResult(indexed.size(), seconds);
+            } catch (RebuildInProgressException e) {
+                throw e;
+            } catch (Exception e) {
+                scope.fail(e.toString());
+                log.error("Index rebuild failed. The previous index remains active.", e);
+                throw new RebuildFailedException("Index rebuild failed", e);
+            }
+        } finally {
+            if (session != null) {
+                session.abort();
+            }
+            if (rebuildLockHeld) {
+                IndexingOrchestrator.unlockQuietly(rebuildLock);
+            }
+            running.set(false);
+        }
+    }
+
+    private void indexInto(RebuildSession target, List<Integer> bookIds, Set<Integer> indexed) throws Exception {
+        int batchSize = workerThreads * 2;
+        for (int from = 0; from < bookIds.size(); from += batchSize) {
+            List<Integer> batch = bookIds.subList(from, Math.min(from + batchSize, bookIds.size()));
+            List<Future<ParsedBook>> futures = new ArrayList<>();
+            for (int bookId : batch) {
+                futures.add(executor.submit(() -> source.parseBook(bookId)));
+            }
+            try {
+                for (int i = 0; i < batch.size(); i++) {
+                    ParsedBook parsed = futures.get(i).get();
+                    target.saveBookIndex(parsed.metadata(), parsed.postings());
+                    indexed.add(batch.get(i));
+                }
+            } catch (ExecutionException e) {
+                futures.forEach(f -> f.cancel(true));
+                if (e.getCause() instanceof Exception cause) throw cause;
+                throw e;
+            } catch (Exception e) {
+                futures.forEach(f -> f.cancel(true));
+                throw e;
+            }
+        }
+    }
+
+    public void shutdown() {
+        executor.shutdownNow();
+        try {
+            executor.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}
