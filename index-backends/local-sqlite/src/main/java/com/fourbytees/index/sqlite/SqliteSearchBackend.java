@@ -1,0 +1,264 @@
+package com.fourbytees.index.sqlite;
+
+import com.fourbytees.common.model.Book;
+import com.fourbytees.common.model.SearchResult;
+import com.fourbytees.common.parser.BodyTokenizer;
+import com.fourbytees.common.spi.SearchBackend;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.sqlite.SQLiteConfig;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Read side over SQLite. Stage 2 opened a new connection for every query; here a small pool of
+ * persistent read-only connections is reused, removing the open/close and schema-parse cost from the
+ * hot path. A connection that throws is discarded and replaced lazily.
+ *
+ * <p>Ranking: single term, {@code freq DESC, book_id ASC} (same as Stage 2; the IDF factor is
+ * constant for a single term so this is the exact TF-IDF order).</p>
+ */
+public class SqliteSearchBackend implements SearchBackend {
+    private static final Logger log = LoggerFactory.getLogger(SqliteSearchBackend.class);
+
+    private static final String SEARCH_SQL = """
+            SELECT b.book_id, b.title, b.author, b.language, b.year, p.freq, COUNT(*) OVER() AS total_matches
+            FROM postings p
+            JOIN books b ON p.book_id = b.book_id
+            WHERE p.term = ?
+              AND (? IS NULL OR LOWER(b.author) LIKE ?)
+              AND (? IS NULL OR LOWER(b.language) = ?)
+              AND (? IS NULL OR b.year = ?)
+            ORDER BY p.freq DESC, b.book_id ASC
+            LIMIT ? OFFSET ?
+            """;
+
+    private static final String COUNT_SQL = """
+            SELECT COUNT(*)
+            FROM postings p
+            JOIN books b ON p.book_id = b.book_id
+            WHERE p.term = ?
+              AND (? IS NULL OR LOWER(b.author) LIKE ?)
+              AND (? IS NULL OR LOWER(b.language) = ?)
+              AND (? IS NULL OR b.year = ?)
+            """;
+
+    private final String jdbcUrl;
+    private final java.util.Properties props;
+    private final BlockingQueue<Connection> pool;
+    private final int poolSize;
+    private final java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile boolean closed;
+
+    public SqliteSearchBackend(String dbPath, int poolSize) {
+        this.jdbcUrl = "jdbc:sqlite:" + dbPath;
+        SQLiteConfig config = new SQLiteConfig();
+        config.setReadOnly(true);
+        this.props = config.toProperties();
+        this.poolSize = Math.max(1, poolSize);
+        this.pool = new ArrayBlockingQueue<>(this.poolSize);
+    }
+
+    private Connection borrow() throws SQLException {
+        Connection pooled = pool.poll();
+        if (pooled != null) {
+            return pooled;
+        }
+        if (created.get() < poolSize) {
+            int n = created.incrementAndGet();
+            if (n <= poolSize) {
+                try {
+                    return DriverManager.getConnection(jdbcUrl, props);
+                } catch (SQLException | RuntimeException e) {
+                    created.decrementAndGet();
+                    throw e;
+                }
+            }
+            created.decrementAndGet();
+        }
+        try {
+            Connection waited = pool.poll(5, TimeUnit.SECONDS);
+            if (waited == null) {
+                throw new SQLException("Timed out waiting for a read-only SQLite connection");
+            }
+            return waited;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Interrupted while waiting for a SQLite connection", e);
+        }
+    }
+
+    private void giveBack(Connection conn, boolean healthy) {
+        if (conn == null) return;
+        if (healthy && !closed && pool.offer(conn)) {
+            return;
+        }
+        try {
+            conn.close();
+        } catch (SQLException ignored) {
+            // already broken
+        }
+        created.decrementAndGet();
+    }
+
+    @FunctionalInterface
+    private interface Work<T> {
+        T run(Connection conn) throws SQLException;
+    }
+
+    private <T> T withConnection(Work<T> work) throws SQLException {
+        Connection conn = borrow();
+        boolean healthy = false;
+        try {
+            T out = work.run(conn);
+            healthy = true;
+            return out;
+        } finally {
+            giveBack(conn, healthy);
+        }
+    }
+
+    @Override
+    public SearchResult search(String rawQuery, String authorFilter, String languageFilter, Integer yearFilter,
+                               int offset, int limit) throws SQLException {
+        Optional<String> term = BodyTokenizer.normalizeQueryTerm(rawQuery);
+        if (term.isEmpty()) {
+            return new SearchResult(Collections.emptyList(), 0);
+        }
+        String authorPattern = authorFilter != null && !authorFilter.isBlank()
+                ? "%" + authorFilter.trim().toLowerCase() + "%" : null;
+        String lang = languageFilter != null && !languageFilter.isBlank() ? languageFilter.trim().toLowerCase() : null;
+
+        return withConnection(conn -> {
+            List<Book> books = new ArrayList<>();
+            int total = 0;
+            try (PreparedStatement ps = conn.prepareStatement(SEARCH_SQL)) {
+                bindFilters(ps, term.get(), authorPattern, lang, yearFilter);
+                ps.setInt(8, limit);
+                ps.setInt(9, offset);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        if (total == 0) total = rs.getInt("total_matches");
+                        books.add(readBook(rs));
+                    }
+                }
+            }
+            if (books.isEmpty() && offset > 0) {
+                // The page is past the end; still report how many matches exist.
+                try (PreparedStatement ps = conn.prepareStatement(COUNT_SQL)) {
+                    bindFilters(ps, term.get(), authorPattern, lang, yearFilter);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) total = rs.getInt(1);
+                    }
+                }
+            }
+            return new SearchResult(books, total);
+        });
+    }
+
+    private static void bindFilters(PreparedStatement ps, String term, String authorPattern, String lang,
+                                    Integer year) throws SQLException {
+        ps.setString(1, term);
+        ps.setString(2, authorPattern);
+        ps.setString(3, authorPattern);
+        ps.setString(4, lang);
+        ps.setString(5, lang);
+        if (year != null) {
+            ps.setInt(6, year);
+            ps.setInt(7, year);
+        } else {
+            ps.setNull(6, Types.INTEGER);
+            ps.setNull(7, Types.INTEGER);
+        }
+    }
+
+    private static Book readBook(ResultSet rs) throws SQLException {
+        Integer year = rs.getObject("year") != null ? rs.getInt("year") : null;
+        return new Book(rs.getInt("book_id"), rs.getString("title"), rs.getString("author"),
+                rs.getString("language"), year);
+    }
+
+    @Override
+    public Optional<Book> getBookById(int bookId) throws SQLException {
+        return withConnection(conn -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT book_id, title, author, language, year FROM books WHERE book_id = ?")) {
+                ps.setInt(1, bookId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? Optional.of(readBook(rs)) : Optional.<Book>empty();
+                }
+            }
+        });
+    }
+
+    @Override
+    public List<String> availableLanguages() throws SQLException {
+        return withConnection(conn -> {
+            List<String> out = new ArrayList<>();
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT DISTINCT language FROM books "
+                         + "WHERE language IS NOT NULL AND language != '' ORDER BY language ASC")) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+            return out;
+        });
+    }
+
+    @Override
+    public List<Integer> availableYears() throws SQLException {
+        return withConnection(conn -> {
+            List<Integer> out = new ArrayList<>();
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT DISTINCT year FROM books "
+                         + "WHERE year IS NOT NULL AND year > 0 ORDER BY year ASC")) {
+                while (rs.next()) out.add(rs.getInt(1));
+            }
+            return out;
+        });
+    }
+
+    @Override
+    public boolean isHealthy() {
+        try {
+            return withConnection(conn -> {
+                try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT 1")) {
+                    return rs.next();
+                }
+            });
+        } catch (SQLException | RuntimeException e) {
+            log.warn("SQLite health check failed: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** A local SQLite file has no notion of published versions; /ready then relies on health only. */
+    @Override
+    public long servedVersion() {
+        return -1L;
+    }
+
+    public void close() {
+        closed = true;
+        Connection c;
+        while ((c = pool.poll()) != null) {
+            try {
+                c.close();
+            } catch (SQLException ignored) {
+                // closing
+            }
+        }
+    }
+}

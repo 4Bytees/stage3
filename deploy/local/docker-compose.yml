@@ -1,0 +1,39 @@
+# Local cluster for testing block 1 on ONE machine:
+#   w1 = crawl+index+search, w2 and w3 = crawl only.
+# Documents live in the shared Hazelcast document store, so w1 can index what w2/w3 downloaded.
+# Run from this folder:  docker compose up --build
+x-worker: &worker
+  build:
+    context: ../..
+    dockerfile: worker/Dockerfile
+  depends_on: [activemq]
+  environment: &env
+    ACTIVEMQ_URL: tcp://activemq:61616
+    HZ_CLUSTER_NAME: stage3
+    HZ_MEMBERS: w1:5701,w2:5701,w3:5701
+    HZ_BACKUP_COUNT: "1"
+    DOCUMENT_STORE: hazelcast
+    INDEX_BACKEND: local-sqlite
+    TRACE_SEARCH: "true"
+    JVM_MAX_HEAP: 512m
+
+services:
+  activemq:
+    image: apache/activemq-classic:5.18.3
+    ports: ["8161:8161"]
+
+  w1:
+    <<: *worker
+    hostname: w1
+    ports: ["7001:7000"]
+    environment: {<<: *env, NODE_ID: w1, ROLES: "crawl,index,search"}
+  w2:
+    <<: *worker
+    hostname: w2
+    ports: ["7002:7000"]
+    environment: {<<: *env, NODE_ID: w2, ROLES: "crawl"}
+  w3:
+    <<: *worker
+    hostname: w3
+    ports: ["7003:7000"]
+    environment: {<<: *env, NODE_ID: w3, ROLES: "crawl"}
