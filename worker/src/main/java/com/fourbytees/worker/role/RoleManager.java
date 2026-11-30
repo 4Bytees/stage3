@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
-/public class RoleManager {
+public class RoleManager {
     private static final Logger log = LoggerFactory.getLogger(RoleManager.class);
 
     private final String nodeId;
