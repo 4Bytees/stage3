@@ -1,0 +1,57 @@
+# Design B (distributed in-memory inverted index partitioned in Hazelcast with synchronous backups), ONE machine for smoke tests.
+#   w1, w2 = crawl+index (mutate distributed IMap partitions directly via EntryProcessor, no snapshots needed)
+#   w3, w4 = search only (read directly from distributed Hazelcast partitions with near-zero freshness lag)
+# Run from this folder:  docker compose up --build
+x-worker: &worker
+  build:
+    context: ../../..
+    dockerfile: worker/Dockerfile
+  depends_on: [activemq]
+  environment: &env
+    ACTIVEMQ_URL: tcp://activemq:61616
+    HZ_CLUSTER_NAME: stage3-design-b
+    HZ_MEMBERS: w1:5701,w2:5701,w3:5701,w4:5701
+    HZ_BACKUP_COUNT: "1"
+    HZ_INDEX_BACKUP_COUNT: "1"
+    HZ_CP_MEMBER_COUNT: "0"
+    DOCUMENT_STORE: hazelcast
+    INDEX_BACKEND: hazelcast
+    READY_STRICT: "true"
+    TRACE_SEARCH: "true"
+    JVM_MAX_HEAP: 512m
+
+services:
+  activemq:
+    image: apache/activemq-classic:5.18.3
+    ports: ["8161:8161"]
+
+  w1:
+    <<: *worker
+    hostname: w1
+    ports: ["7001:7000"]
+    environment: {<<: *env, NODE_ID: w1, ROLES: "crawl,index"}
+    volumes: ["w1_data:/data"]
+  w2:
+    <<: *worker
+    hostname: w2
+    ports: ["7002:7000"]
+    environment: {<<: *env, NODE_ID: w2, ROLES: "crawl,index"}
+    volumes: ["w2_data:/data"]
+  w3:
+    <<: *worker
+    hostname: w3
+    ports: ["7003:7000"]
+    environment: {<<: *env, NODE_ID: w3, ROLES: "search"}
+    volumes: ["w3_data:/data"]
+  w4:
+    <<: *worker
+    hostname: w4
+    ports: ["7004:7000"]
+    environment: {<<: *env, NODE_ID: w4, ROLES: "search"}
+    volumes: ["w4_data:/data"]
+
+volumes:
+  w1_data:
+  w2_data:
+  w3_data:
+  w4_data:
