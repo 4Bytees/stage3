@@ -32,6 +32,11 @@ public final class SystemConstants {
     public static final String LOCK_INDEX_WRITER = "index-writer";
     public static final String LOCK_INDEX_REBUILD = "index-rebuild";
     public static final String INDEX_VERSION_KEY = "index-published-version";
+    /** Design A: highest snapshot version whose file is already available to download. */
+    public static final String INDEX_SNAPSHOT_VERSION_KEY = "index-snapshot-version";
+    /** Design A: per-version announcements "url|sha256|size" and publish timestamps in map index-meta. */
+    public static final String SNAPSHOT_ANNOUNCE_PREFIX = "snapshot:";
+    public static final String SNAPSHOT_PUBLISHED_AT_PREFIX = "publishedAt:";
 
     public static final String TASK_CRAWL = "crawl";
     public static final String TASK_INDEX = "index";

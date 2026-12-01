@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Read side over SQLite. Stage 2 opened a new connection for every query; here a small pool of
@@ -133,16 +134,17 @@ public class SqliteSearchBackend implements SearchBackend {
         }
     }
 
+    /** Closes idle pooled connections so new ones are opened on the freshly swapped content. */
     public synchronized void reloadPool() {
-    Connection conn;
+        Connection conn;
         while ((conn = pool.poll()) != null) {
             try {
                 conn.close();
             } catch (SQLException ignored) {
                 // closing stale pooled connection
             }
+            created.decrementAndGet();
         }
-        created.set(0);
     }
 
     public void markServedVersion(long version) {

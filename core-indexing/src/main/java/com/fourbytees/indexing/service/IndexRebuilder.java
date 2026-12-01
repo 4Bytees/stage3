@@ -69,6 +69,14 @@ public class IndexRebuilder {
 
     public IndexRebuilder(IndexWriter writer, Coordination coordination, BookSource source, int workerThreads,
                           long writerLeaseMs, long rebuildLeaseMs, TaskLedger ledger) {
+        this(writer, coordination, source, workerThreads, writerLeaseMs, rebuildLeaseMs, ledger, null, null);
+    }
+
+    public IndexRebuilder(IndexWriter writer, Coordination coordination, BookSource source, int workerThreads,
+                          long writerLeaseMs, long rebuildLeaseMs, TaskLedger ledger,
+                          String indexDbPath, SnapshotPublisher snapshotPublisher) {
+        this.indexDbPath = indexDbPath;
+        this.snapshotPublisher = snapshotPublisher;
         this.writer = writer;
         this.source = source;
         this.workerThreads = Math.max(1, workerThreads);
@@ -114,6 +122,12 @@ public class IndexRebuilder {
                     indexInto(session, late, indexed);
                     session.commit();
                     session = null;
+                    // Design A: the snapshot file must exist BEFORE the version becomes visible.
+                    // writerLock is held, so nobody else can bump the counter in between.
+                    if (snapshotPublisher != null && indexDbPath != null) {
+                        long next = indexVersion.current() + 1;
+                        snapshotPublisher.onVersionPublished(next, indexDbPath, System.currentTimeMillis());
+                    }
                     newVersion = indexVersion.increment();
                 } finally {
                     IndexingOrchestrator.unlockQuietly(writerLock);

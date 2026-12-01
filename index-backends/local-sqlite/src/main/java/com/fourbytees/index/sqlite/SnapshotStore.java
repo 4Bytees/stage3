@@ -3,95 +3,141 @@ package com.fourbytees.index.sqlite;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.util.UUID;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
- * Downloads a versioned SQLite snapshot (metadata_vN.db) and applies it atomically
- * to the local SqliteStore and SqliteSearchBackend.
+ * Directory of published, immutable index snapshots: {@code metadata_vN.db} plus {@code metadata_vN.db.sha256}.
+ * A snapshot is built with {@code VACUUM INTO} (a consistent single file, no WAL sidecars) into a temporary
+ * name and then renamed atomically, so a half-written file is never visible under its final name.
  */
-public final class SnapshotSyncService {
-    private static final Logger log = LoggerFactory.getLogger(SnapshotSyncService.class);
+public final class SnapshotStore {
+    private static final Logger log = LoggerFactory.getLogger(SnapshotStore.class);
+    private static final Pattern NAME = Pattern.compile("metadata_v(\\d+)\\.db");
 
-    private final SqliteStore store;
-    private final SqliteSearchBackend reader;
-    private final String snapshotUrlTemplate;
-    private final HttpClient httpClient;
+    private final Path dir;
 
-    public SnapshotSyncService(SqliteStore store, SqliteSearchBackend reader, String snapshotUrlTemplate) {
-        this.store = store;
-        this.reader = reader;
-        this.snapshotUrlTemplate = snapshotUrlTemplate;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
+    public SnapshotStore(String directory) {
+        this.dir = Path.of(directory).toAbsolutePath();
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot create snapshot dir " + dir, e);
+        }
     }
 
-    public synchronized boolean syncToVersion(long targetVersion) {
-        if (targetVersion <= reader.servedVersion()) {
-            return false;
-        }
-        if (snapshotUrlTemplate == null || snapshotUrlTemplate.isBlank()) {
-            log.warn("No snapshot URL template configured; cannot download version {}", targetVersion);
-            return false;
-        }
+    public Path dir() {
+        return dir;
+    }
 
-        String url = String.format(snapshotUrlTemplate, targetVersion);
-        Path tempSnapshot = Path.of(store.path() + ".download-v" + targetVersion + "-" + UUID.randomUUID() + ".db");
-        long t0 = System.nanoTime();
+    private Path fileFor(long version) {
+        return dir.resolve("metadata_v" + version + ".db");
+    }
 
+    private Path hashFileFor(long version) {
+        return dir.resolve("metadata_v" + version + ".db.sha256");
+    }
+
+    /** Builds metadata_v{version}.db from {@code sourceDbPath} and returns its final path. */
+    public Path publishSnapshot(long version, String sourceDbPath) {
+        Path tmp = dir.resolve("metadata_v" + version + ".db.building");
         try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(30))
-                    .GET()
-                    .build();
-
-            HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-            if (response.statusCode() != 200) {
-                log.warn("Snapshot download failed for version {} from {} with HTTP {}",
-                        targetVersion, url, response.statusCode());
-                return false;
+            Files.deleteIfExists(tmp);
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + sourceDbPath);
+                 Statement st = conn.createStatement()) {
+                st.execute("PRAGMA busy_timeout=30000");
+                st.execute("VACUUM INTO '" + tmp.toString().replace("'", "''") + "'");
             }
-
-            try (InputStream in = response.body()) {
-                Files.copy(in, tempSnapshot);
-            }
-
-            if (!Files.exists(tempSnapshot) || Files.size(tempSnapshot) == 0L) {
-                log.warn("Downloaded snapshot for version {} is empty", targetVersion);
-                return false;
-            }
-
-            store.replaceContentsFrom(tempSnapshot.toAbsolutePath().toString());
-            reader.reloadPool();
-            reader.markServedVersion(targetVersion);
-
-            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-            log.info("Applied snapshot v{} in {} ms (servedVersion={})",
-                    targetVersion, elapsedMs, reader.servedVersion());
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("Interrupted while syncing snapshot v{}", targetVersion);
-            return false;
-        } catch (Exception e) {
-            log.error("Failed to sync snapshot v{} from {}: {}", targetVersion, url, e.getMessage());
-            return false;
-        } finally {
+            String hash = sha256(tmp);
+            Path target = fileFor(version);
+            Files.writeString(hashFileFor(version), hash + "\n", StandardCharsets.UTF_8);
             try {
-                SqliteStore.deleteDatabaseFiles(tempSnapshot.toString());
-                Files.deleteIfExists(tempSnapshot);
-            } catch (Exception ignored) {
-                // best-effort cleanup
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException atomicUnsupported) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            log.info("Snapshot v{} published: {} ({} bytes, sha256={})", version, target, size(version), hash);
+            return target;
+        } catch (SQLException | IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // best effort
+            }
+            throw new IllegalStateException("Could not publish snapshot v" + version + ": " + e.getMessage(), e);
+        }
+    }
+
+    public Optional<Path> findSnapshot(long version) {
+        Path p = fileFor(version);
+        return Files.isRegularFile(p) ? Optional.of(p) : Optional.empty();
+    }
+
+    public long size(long version) {
+        try {
+            return Files.size(fileFor(version));
+        } catch (IOException e) {
+            return -1L;
+        }
+    }
+
+    public Optional<String> sha256Of(long version) {
+        try {
+            return Optional.of(Files.readString(hashFileFor(version), StandardCharsets.UTF_8).trim());
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Keeps only the {@code keep} highest versions; older files are deleted. */
+    public void retainLatest(int keep) {
+        List<Long> versions = new ArrayList<>();
+        try (Stream<Path> files = Files.list(dir)) {
+            files.forEach(f -> {
+                Matcher m = NAME.matcher(f.getFileName().toString());
+                if (m.matches()) versions.add(Long.parseLong(m.group(1)));
+            });
+        } catch (IOException e) {
+            log.warn("Could not list snapshots: {}", e.toString());
+            return;
+        }
+        versions.sort(Long::compare);
+        for (int i = 0; i < versions.size() - Math.max(1, keep); i++) {
+            long v = versions.get(i);
+            try {
+                Files.deleteIfExists(fileFor(v));
+                Files.deleteIfExists(hashFileFor(v));
+            } catch (IOException e) {
+                log.warn("Could not delete old snapshot v{}: {}", v, e.toString());
+            }
+        }
+    }
+
+    public static String sha256(Path file) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            return HexFormat.of().formatHex(md.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
     }
 }

@@ -68,7 +68,8 @@ public class WorkerRoutes {
     public WorkerRoutes(WorkerConfig config, NodeIdentity identity, Coordination coordination, RoleManager roles,
                         TaskLedger ledger, CrawlTaskQueue queue, DocumentStore documents, OutboxService outbox,
                         IndexingOrchestrator orchestrator, IndexRebuilder rebuilder, IndexBackend backend,
-                        SearchRole searchRole, JmsSupplier jms) {
+                        SearchRole searchRole, JmsSupplier jms, SnapshotStore snapshotStore,
+                        AtomicLong lastFreshnessMs) {
         this.config = config;
         this.identity = identity;
         this.coordination = coordination;
@@ -124,6 +125,17 @@ public class WorkerRoutes {
         app.get("/internal/ledger/matrix", this::ledgerMatrix);
     }
 
+    private long snapshotVersion() {
+        String raw = coordination.<String, String>map(SystemConstants.MAP_INDEX_META)
+                .get(SystemConstants.INDEX_SNAPSHOT_VERSION_KEY);
+        if (raw == null) return 0L;
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
     private void downloadSnapshot(Context ctx) {
         if (snapshotStore == null) {
             json(ctx, 404, Map.of("error", "Snapshots not supported by active index backend"));
@@ -142,11 +154,12 @@ public class WorkerRoutes {
             return;
         }
         Path file = snap.get();
-        try (InputStream in = Files.newInputStream(file)) {
+        try {
             ctx.status(200)
                     .contentType("application/octet-stream")
+                    .header("Content-Length", String.valueOf(Files.size(file)))
                     .header("Content-Disposition", "attachment; filename=\"" + file.getFileName() + "\"")
-                    .result(in.readAllBytes());
+                    .result(Files.newInputStream(file)); // Javalin closes the stream after sending it
         } catch (IOException e) {
             json(ctx, 500, Map.of("error", "Failed to read snapshot: " + e.getMessage()));
         }
@@ -208,9 +221,13 @@ public class WorkerRoutes {
                 reasons.add("index backend is not healthy");
             }
             long served = backend.reader().servedVersion();
-            long published = coordination.indexVersion().current();
+            long counter = coordination.indexVersion().current();
+            // Design A: a node is current when it holds the latest PUBLISHED SNAPSHOT (file already available);
+            // the raw counter also moves with every book indexed on any index node and is shown for reference.
+            long published = snapshotStore != null ? snapshotVersion() : counter;
             checks.put("servedIndexVersion", served);
             checks.put("publishedIndexVersion", published);
+            checks.put("indexCounter", counter);
             if (config.strictReady && served >= 0 && served < published) {
                 ready = false;
                 reasons.add("index version " + served + " is behind published version " + published);
