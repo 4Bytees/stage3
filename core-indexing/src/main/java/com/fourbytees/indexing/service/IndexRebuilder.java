@@ -33,6 +33,11 @@ public class IndexRebuilder {
         ParsedBook parseBook(int bookId) throws Exception;
     }
 
+    @FunctionalInterface
+    public interface SnapshotPublisher {
+        void onVersionPublished(long version, String dbPath, long publishedAtEpochMs);
+    }
+
     public record RebuildResult(int booksProcessed, double elapsedSeconds) {}
 
     public static class RebuildInProgressException extends RuntimeException {
@@ -57,6 +62,10 @@ public class IndexRebuilder {
     private final IndexVersion indexVersion;
     private final KeyValueStore<Integer, String> bookState;
     private final TaskLedger ledger;
+    private final String indexDbPath;
+    private final SnapshotPublisher snapshotPublisher;
+
+    
 
     public IndexRebuilder(IndexWriter writer, Coordination coordination, BookSource source, int workerThreads,
                           long writerLeaseMs, long rebuildLeaseMs, TaskLedger ledger) {

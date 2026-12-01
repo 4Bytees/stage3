@@ -10,6 +10,7 @@ import com.fourbytees.common.spi.ClusterInfo;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
+import com.fourbytees.index.sqlite.SnapshotStore;
 import com.fourbytees.indexing.http.IndexHandlers;
 import com.fourbytees.indexing.service.IndexRebuilder;
 import com.fourbytees.indexing.service.IndexingOrchestrator;
@@ -27,13 +28,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class WorkerRoutes {
     private static final Logger log = LoggerFactory.getLogger(WorkerRoutes.class);
@@ -54,6 +61,8 @@ public class WorkerRoutes {
     private final IndexBackend backend;
     private final SearchRole searchRole;
     private final JmsSupplier jms;
+    private final SnapshotStore snapshotStore;
+    private final AtomicLong lastFreshnessMs;
     private final Gson gson = new Gson();
 
     public WorkerRoutes(WorkerConfig config, NodeIdentity identity, Coordination coordination, RoleManager roles,
@@ -73,6 +82,8 @@ public class WorkerRoutes {
         this.backend = backend;
         this.searchRole = searchRole;
         this.jms = jms;
+        this.snapshotStore = snapshotStore;
+        this.lastFreshnessMs = lastFreshnessMs != null ? lastFreshnessMs : new AtomicLong(-1L);
     }
 
     public void register(Javalin app) {
@@ -99,6 +110,7 @@ public class WorkerRoutes {
         app.post("/internal/index/update/{id}", index::updateSingle);
         app.post("/internal/index/rebuild", index::rebuildAll);
         app.get("/internal/index/status", index::status);
+        app.get("/internal/snapshot/{version}", this::downloadSnapshot);
 
         app.get("/health", this::health);
         app.get("/ready", this::ready);
@@ -110,6 +122,34 @@ public class WorkerRoutes {
         app.get("/internal/cluster", ctx -> json(ctx, 200, cluster()));
         app.get("/internal/ledger", this::ledgerList);
         app.get("/internal/ledger/matrix", this::ledgerMatrix);
+    }
+
+    private void downloadSnapshot(Context ctx) {
+        if (snapshotStore == null) {
+            json(ctx, 404, Map.of("error", "Snapshots not supported by active index backend"));
+            return;
+        }
+        long version;
+        try {
+            version = Long.parseLong(ctx.pathParam("version"));
+        } catch (NumberFormatException e) {
+            json(ctx, 400, Map.of("error", "Invalid snapshot version"));
+            return;
+        }
+        Optional<Path> snap = snapshotStore.findSnapshot(version);
+        if (snap.isEmpty()) {
+            json(ctx, 404, Map.of("error", "Snapshot not found for version " + version));
+            return;
+        }
+        Path file = snap.get();
+        try (InputStream in = Files.newInputStream(file)) {
+            ctx.status(200)
+                    .contentType("application/octet-stream")
+                    .header("Content-Disposition", "attachment; filename=\"" + file.getFileName() + "\"")
+                    .result(in.readAllBytes());
+        } catch (IOException e) {
+            json(ctx, 500, Map.of("error", "Failed to read snapshot: " + e.getMessage()));
+        }
     }
 
     private void beforeRequest(Context ctx) {
@@ -216,6 +256,8 @@ public class WorkerRoutes {
         body.put("nodeId", identity.nodeId());
         body.put("index_status", healthy ? "connected" : "error");
         body.put("active_index_version", coordination.indexVersion().current());
+        body.put("served_index_version", backend.reader().servedVersion());
+        body.put("last_freshness_ms", lastFreshnessMs.get());
         body.put("roles", roles.statuses());
         json(ctx, 200, body);
     }

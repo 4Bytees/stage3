@@ -60,7 +60,8 @@ public class SqliteSearchBackend implements SearchBackend {
     private final java.util.Properties props;
     private final BlockingQueue<Connection> pool;
     private final int poolSize;
-    private final java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
+    private final AtomicInteger created = new AtomicInteger();
+    private final LocalVersionTracker versionTracker;
     private volatile boolean closed;
 
     public SqliteSearchBackend(String dbPath, int poolSize) {
@@ -70,6 +71,7 @@ public class SqliteSearchBackend implements SearchBackend {
         this.props = config.toProperties();
         this.poolSize = Math.max(1, poolSize);
         this.pool = new ArrayBlockingQueue<>(this.poolSize);
+        this.versionTracker = new LocalVersionTracker(dbPath);
     }
 
     private Connection borrow() throws SQLException {
@@ -129,6 +131,30 @@ public class SqliteSearchBackend implements SearchBackend {
         } finally {
             giveBack(conn, healthy);
         }
+    }
+
+    public synchronized void reloadPool() {
+    Connection conn;
+        while ((conn = pool.poll()) != null) {
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+                // closing stale pooled connection
+            }
+        }
+        created.set(0);
+    }
+
+    public void markServedVersion(long version) {
+        versionTracker.markApplied(version);
+    }
+
+    public long lastAppliedAtEpochMs() {
+        return versionTracker.appliedAtEpochMs();
+    }
+
+    public String lastAppliedAtIso() {
+        return versionTracker.appliedAtIso();
     }
 
     @Override
@@ -247,9 +273,10 @@ public class SqliteSearchBackend implements SearchBackend {
     /** A local SQLite file has no notion of published versions; /ready then relies on health only. */
     @Override
     public long servedVersion() {
-        return -1L;
+        return versionTracker.currentVersion();
     }
 
+    @Override
     public void close() {
         closed = true;
         Connection c;

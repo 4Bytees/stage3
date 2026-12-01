@@ -1,0 +1,48 @@
+services:
+  worker-index:
+    image: ${WORKER_IMAGE:-fourbytees/worker:stage3}
+    container_name: design-a-index
+    ports:
+      - "7001:7001"
+    environment:
+      NODE_ID: worker-index-1
+      PORT: "7001"
+      ROLES: "index"
+      INDEX_BACKEND: "local-sqlite"
+      SQLITE_DB_PATH: "/data/index/index.db"
+      SQLITE_READ_POOL: "4"
+      SNAPSHOT_DIR: "/data/snapshots"
+      READY_STRICT: "true"
+      ACTIVEMQ_URL: "${ACTIVEMQ_URL:-tcp://activemq:61616}"
+      HZ_CLUSTER_NAME: "${HZ_CLUSTER_NAME:-stage3}"
+      HZ_MEMBERS: "${HZ_MEMBERS:-worker-index-1:5701,worker-search-1:5701}"
+      HZ_CP_MEMBER_COUNT: "0"
+    volumes:
+      - design_a_index_data:/data
+
+  worker-search:
+    image: ${WORKER_IMAGE:-fourbytees/worker:stage3}
+    container_name: design-a-search
+    ports:
+      - "7002:7002"
+    depends_on:
+      - worker-index
+    environment:
+      NODE_ID: worker-search-1
+      PORT: "7002"
+      ROLES: "search"
+      INDEX_BACKEND: "local-sqlite"
+      SQLITE_DB_PATH: "/data/search/index.db"
+      SQLITE_READ_POOL: "4"
+      SNAPSHOT_URL_TEMPLATE: "http://worker-index:7001/internal/snapshot/%d"
+      READY_STRICT: "true"
+      ACTIVEMQ_URL: "${ACTIVEMQ_URL:-tcp://activemq:61616}"
+      HZ_CLUSTER_NAME: "${HZ_CLUSTER_NAME:-stage3}"
+      HZ_MEMBERS: "${HZ_MEMBERS:-worker-index-1:5701,worker-search-1:5701}"
+      HZ_CP_MEMBER_COUNT: "0"
+    volumes:
+      - design_a_search_data:/data
+
+volumes:
+  design_a_index_data:
+  design_a_search_data:

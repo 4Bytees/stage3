@@ -12,8 +12,11 @@ import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
 import com.fourbytees.common.spi.IndexBackendFactory;
+import com.fourbytees.common.spi.KeyValueStore;
 import com.fourbytees.common.store.FileDocumentStore;
 import com.fourbytees.common.store.KvDocumentStore;
+import com.fourbytees.index.sqlite.LocalSqliteBackendFactory;
+import com.fourbytees.index.sqlite.SnapshotStore;
 import com.fourbytees.indexing.config.IndexingConfig;
 import com.fourbytees.indexing.messaging.BookDownloadedHandler;
 import com.fourbytees.indexing.role.IndexRole;
@@ -34,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.util.ServiceLoader;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class WorkerApp {
     private static final Logger log = LoggerFactory.getLogger(WorkerApp.class);
@@ -52,6 +56,9 @@ public final class WorkerApp {
     private final SearchRole searchRole;
     private final CrawlRole crawlRole;
     private final IndexRole indexRole;
+    private final OutboxService outbox;
+    private final SnapshotStore snapshotStore;
+    private final AtomicLong lastFreshnessMs = new AtomicLong(-1L);
     private Javalin javalin;
 
     public WorkerApp(WorkerConfig config, NodeIdentity identity, Coordination coordination, Object clusterHandle,
@@ -64,6 +71,14 @@ public final class WorkerApp {
         this.ledger = new TaskLedger(identity, coordination.<String, LedgerEntry>map(SystemConstants.MAP_TASK_LEDGER));
         this.documents = createDocumentStore();
         this.backend = createBackend(clusterHandle);
+
+        LocalSqliteBackendFactory.LocalSqliteExtras sqliteExtras = backend
+                .extension(LocalSqliteBackendFactory.LocalSqliteExtras.class)
+                .map(LocalSqliteBackendFactory.LocalSqliteExtras.class::cast)
+                .orElse(null);
+        this.snapshotStore = sqliteExtras != null ? sqliteExtras.snapshotStore() : null;
+
+        KeyValueStore<String, String> indexMeta = coordination.map(SystemConstants.MAP_INDEX_META);
 
         var bookState = coordination.<Integer, String>map(SystemConstants.MAP_BOOK_STATE);
         this.queue = new CrawlTaskQueue(coordination.<Integer, CrawlTask>map(SystemConstants.MAP_CRAWL_TASKS),
@@ -79,12 +94,42 @@ public final class WorkerApp {
                 indexingConfig.bookIndexedPublishAttempts, indexingConfig.bookIndexedRetryDelayMs);
         this.orchestrator = new IndexingOrchestrator(indexingConfig, coordination, documents, backend.writer(),
                 publisher, ledger, identity.nodeId());
+
+        String dbPath = sqliteExtras != null ? sqliteExtras.dbPath() : null;
+        IndexRebuilder.SnapshotPublisher snapshotPublisher = (version, sourceDbPath, publishedAtMs) -> {
+            indexMeta.put("publishedAt:" + version, String.valueOf(publishedAtMs));
+            if (snapshotStore != null) {
+                snapshotStore.publishSnapshot(version, sourceDbPath);
+                snapshotStore.retainLatest(5);
+            }
+        };
+
         this.rebuilder = new IndexRebuilder(backend.writer(), coordination, orchestrator, indexingConfig.workerThreads,
-                indexingConfig.writerLockLeaseMs, indexingConfig.rebuildLockLeaseMs, ledger);
+                indexingConfig.writerLockLeaseMs, indexingConfig.rebuildLockLeaseMs, ledger,
+                dbPath, snapshotPublisher);
         BookDownloadedHandler handler = new BookDownloadedHandler(orchestrator,
                 coordination.<Integer, Integer>map(SystemConstants.MAP_BOOK_RETRIES), bookState, indexingConfig);
         this.indexRole = new IndexRole(indexingConfig, jms, handler, orchestrator);
-        this.searchRole = new SearchRole();
+
+        Runnable syncTask = sqliteExtras == null ? null : () -> {
+            long published = coordination.indexVersion().current();
+            long served = backend.reader().servedVersion();
+            if (published > served && sqliteExtras.snapshotSyncService().syncToVersion(published)) {
+                long appliedAt = sqliteExtras.sqliteReader().lastAppliedAtEpochMs();
+                String rawPublishedAt = indexMeta.get("publishedAt:" + published);
+                if (rawPublishedAt != null && appliedAt > 0) {
+                    try {
+                        long pubAt = Long.parseLong(rawPublishedAt);
+                        long freshness = Math.max(0L, appliedAt - pubAt);
+                        lastFreshnessMs.set(freshness);
+                        log.info("Freshness for index v{} on node {}: {} ms", published, identity.nodeId(), freshness);
+                    } catch (NumberFormatException ignored) {
+                        // ignore malformed timestamp
+                    }
+                }
+            }
+        };
+        this.searchRole = new SearchRole(syncTask, 1000L);
 
         this.roles = new RoleManager(identity.nodeId(),
                 coordination.<String, String>map(SystemConstants.MAP_ROLE_ASSIGNMENTS));
@@ -94,8 +139,6 @@ public final class WorkerApp {
 
         this.outbox = outbox;
     }
-
-    private final OutboxService outbox;
 
     private DocumentStore createDocumentStore() {
         if ("file".equalsIgnoreCase(config.documentStore)) {
@@ -120,7 +163,7 @@ public final class WorkerApp {
     public void start() {
         javalin = Javalin.create(cfg -> cfg.showJavalinBanner = false);
         new WorkerRoutes(config, identity, coordination, roles, ledger, queue, documents, outbox, orchestrator,
-                rebuilder, backend, searchRole, jms).register(javalin);
+                rebuilder, backend, searchRole, jms, snapshotStore, lastFreshnessMs).register(javalin);
         roles.watchAssignments();
         roles.setRoles(config.initialRoles);
         javalin.start(config.port);
