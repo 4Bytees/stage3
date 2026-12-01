@@ -16,6 +16,7 @@ x-worker: &worker
     HZ_CP_MEMBER_COUNT: "0"
     DOCUMENT_STORE: hazelcast
     INDEX_BACKEND: hazelcast
+    GUTENBERG_URL_TEMPLATE: "${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}"
     READY_STRICT: "true"
     TRACE_SEARCH: "true"
     JVM_MAX_HEAP: 512m
