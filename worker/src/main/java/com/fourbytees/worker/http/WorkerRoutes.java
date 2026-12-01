@@ -10,6 +10,7 @@ import com.fourbytees.common.spi.ClusterInfo;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
+import com.fourbytees.index.hazelcast.HazelcastIndexDiagnostics;
 import com.fourbytees.index.sqlite.SnapshotStore;
 import com.fourbytees.indexing.http.IndexHandlers;
 import com.fourbytees.indexing.service.IndexRebuilder;
@@ -62,6 +63,7 @@ public class WorkerRoutes {
     private final SearchRole searchRole;
     private final JmsSupplier jms;
     private final SnapshotStore snapshotStore;
+    private final HazelcastIndexDiagnostics hzDiagnostics;
     private final AtomicLong lastFreshnessMs;
     private final Gson gson = new Gson();
 
@@ -84,6 +86,9 @@ public class WorkerRoutes {
         this.searchRole = searchRole;
         this.jms = jms;
         this.snapshotStore = snapshotStore;
+        this.hzDiagnostics = backend.extension(HazelcastIndexDiagnostics.class)
+                .map(HazelcastIndexDiagnostics.class::cast)
+                .orElse(null);
         this.lastFreshnessMs = lastFreshnessMs != null ? lastFreshnessMs : new AtomicLong(-1L);
     }
 
@@ -111,6 +116,8 @@ public class WorkerRoutes {
         app.post("/internal/index/update/{id}", index::updateSingle);
         app.post("/internal/index/rebuild", index::rebuildAll);
         app.get("/internal/index/status", index::status);
+        app.get("/internal/index/partitions", this::indexPartitions);
+        app.get("/internal/index/diagnostics", this::indexPartitions);
         app.get("/internal/snapshot/{version}", this::downloadSnapshot);
 
         app.get("/health", this::health);
@@ -208,6 +215,15 @@ public class WorkerRoutes {
         json(ctx, 200, body);
     }
 
+    private void indexPartitions(Context ctx) {
+        if (hzDiagnostics == null) {
+            json(ctx, 404, Map.of("error", "Distributed partition diagnostics are not supported by active index backend",
+                    "indexBackend", backend.name()));
+            return;
+        }
+        json(ctx, 200, hzDiagnostics.snapshot());
+    }
+
     private void ready(Context ctx) {
         Map<String, Object> checks = new LinkedHashMap<>();
         boolean ready = true;
@@ -221,19 +237,43 @@ public class WorkerRoutes {
                 reasons.add("index backend is not healthy");
             }
             long served = backend.reader().servedVersion();
-            long counter = coordination.indexVersion().current();
+            long counter = safeIndexCounter();
             // Design A: a node is current when it holds the latest PUBLISHED SNAPSHOT (file already available);
             // the raw counter also moves with every book indexed on any index node and is shown for reference.
             long published = snapshotStore != null ? snapshotVersion() : counter;
             checks.put("servedIndexVersion", served);
             checks.put("publishedIndexVersion", published);
             checks.put("indexCounter", counter);
-            if (config.strictReady && served >= 0 && served < published) {
+            if (config.strictReady && (served < 0 || (published >= 0 && served < published))) {
                 ready = false;
                 reasons.add("index version " + served + " is behind published version " + published);
             }
         }
-        checks.put("clusterSize", coordination.clusterInfo().size());
+        if (hzDiagnostics != null) {
+            HazelcastIndexDiagnostics.ReadinessReport pr = hzDiagnostics.checkReadiness();
+            checks.put("hazelcastRunning", pr.hazelcastRunning());
+            checks.put("partitionTableInitialized", pr.partitionTableInitialized());
+            checks.put("localMemberSafe", pr.localMemberSafe());
+            checks.put("clusterSafe", pr.clusterSafe());
+            checks.put("localPartitions", pr.localPartitions());
+            checks.put("totalPartitions", pr.totalPartitions());
+            checks.put("partitionLostCount", pr.partitionLostCount());
+            if (!pr.ready()) {
+                ready = false;
+                for (String reason : pr.reasons()) {
+                    if (!reasons.contains(reason)) {
+                        reasons.add(reason);
+                    }
+                }
+            }
+        }
+        try {
+            checks.put("clusterSize", coordination.clusterInfo().size());
+        } catch (RuntimeException e) {
+            checks.put("clusterSize", 0);
+            ready = false;
+            reasons.add("cluster coordination unavailable: " + e.getMessage());
+        }
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ready", ready);
@@ -242,6 +282,14 @@ public class WorkerRoutes {
         body.put("checks", checks);
         if (!ready) body.put("reasons", reasons);
         json(ctx, ready ? 200 : 503, body);
+    }
+
+    private long safeIndexCounter() {
+        try {
+            return coordination.indexVersion().current();
+        } catch (RuntimeException e) {
+            return -1L;
+        }
     }
 
     private void whoami(Context ctx) {
@@ -294,6 +342,10 @@ public class WorkerRoutes {
             members.add(m);
         }
         body.put("members", members);
+        if (hzDiagnostics != null) {
+            body.put("indexBackupCount", hzDiagnostics.backupCount());
+            body.put("indexPartitionsByMember", hzDiagnostics.primaryPartitionsByMember());
+        }
         return body;
     }
 

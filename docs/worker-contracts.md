@@ -19,7 +19,9 @@ necesitan los otros bloques (Design A/B, Nginx/Consul, benchmarks).
 | `HZ_HEARTBEAT_SECONDS` / `HZ_MAX_NO_HEARTBEAT_SECONDS` | 2 / 15 | Velocidad de detección de caídas |
 | `HZ_CP_MEMBER_COUNT` | 0 | 0 = sin subsistema CP (decisión: solo estructuras AP) |
 | `DOCUMENT_STORE` | `hazelcast` | `hazelcast` (IMap con backups) o `file` (disco local, `DATALAKE_PATH`) |
-| `INDEX_BACKEND` | `local-sqlite` | Backend de índice (SPI, ver abajo) |
+| `INDEX_BACKEND` | `local-sqlite` | Backend de índice SPI: `local-sqlite` (Diseño A) o `hazelcast` (Diseño B) |
+| `HZ_INDEX_BACKUP_COUNT` | `HZ_BACKUP_COUNT` (1) | Backups síncronos (`>= 1`) de los `IMap` del índice en Diseño B |
+| `HZ_INDEX_MIN_MEMBERS` | 1 | Mínimo de miembros del clúster exigidos por `/ready` en Diseño B |
 | `SQLITE_DB_PATH` / `SQLITE_READ_POOL` | `./data/index.db` / 4 | SQLite local y conexiones de solo lectura persistentes |
 | `GUTENBERG_URL_TEMPLATE` | URL de Gutenberg | Plantilla con `%d` (útil para un mirror o para tests) |
 | `CRAWL_LEASE_MS` / `CRAWL_MAX_ATTEMPTS` | 120000 / 3 | Lease de una tarea de crawl y reintentos |
@@ -38,6 +40,7 @@ necesitan los otros bloques (Design A/B, Nginx/Consul, benchmarks).
 | `GET /ready` | todos | 200/503; incluye `servedIndexVersion` vs `publishedIndexVersion` |
 | `GET /whoami` | todos | nodeId, roles, backend, versión de índice, tareas ejecutadas aquí, clúster |
 | `GET /internal/roles`, `POST/PUT /internal/roles?roles=crawl,index[&node=X]` | todos | Cambio de roles en caliente (sin recompilar ni reiniciar). Con `node=` se escribe la asignación y el otro nodo la aplica |
+| `GET /internal/index/partitions` | todos | Diagnóstico del índice distribuido Diseño B (particiones por miembro, lecturas locales/remotas, rebalanceo, backups) |
 | `GET /internal/cluster` | todos | Miembros Hazelcast |
 | `GET /internal/ledger?type=&node=&limit=`, `GET /internal/ledger/matrix` | todos | Evidencia de qué nodo ejecutó qué tarea |
 

@@ -20,4 +20,7 @@ public interface SearchBackend {
     boolean isHealthy();
 
     long servedVersion();
+
+    default void close() {
+    }
 }

@@ -1,0 +1,168 @@
+package com.fourbytees.worker;
+
+import com.fourbytees.common.coord.hz.HazelcastCoordination;
+import com.fourbytees.common.coord.hz.HazelcastNode;
+import com.fourbytees.common.coord.hz.HazelcastSettings;
+import com.fourbytees.common.jms.JmsSupplier;
+import com.fourbytees.common.node.NodeIdentity;
+import com.fourbytees.ingestion.source.BookSource;
+import com.fourbytees.worker.config.WorkerConfig;
+import com.google.gson.Gson;
+import com.hazelcast.core.HazelcastInstance;
+import org.junit.jupiter.api.Test;
+
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HazelcastWorkerHttpTest {
+
+    private static int freePort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private static final class NoopJms extends JmsSupplier {
+        NoopJms() {
+            super("tcp://127.0.0.1:1");
+        }
+
+        @Override
+        public synchronized javax.jms.Connection connection() throws javax.jms.JMSException {
+            throw new javax.jms.JMSException("No broker required for HTTP integration test");
+        }
+
+        @Override
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @Override
+        public Sender sender() {
+            return (queue, payload, persistent) -> {
+            };
+        }
+
+        @Override
+        public synchronized void close() {
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void workerServesHazelcastIndexSearchReadyAndPartitionDiagnosticsWithoutRecompiling() throws Exception {
+        String clusterName = "worker-http-hz-" + UUID.randomUUID().toString().substring(0, 8);
+        int hzPort1 = freePort();
+        int hzPort2 = freePort();
+        int httpPort1 = freePort();
+        int httpPort2 = freePort();
+
+        List<String> seeds = List.of("127.0.0.1:" + hzPort1, "127.0.0.1:" + hzPort2);
+        HazelcastInstance hz1 = HazelcastNode.start(new HazelcastSettings(
+                clusterName, "w1", hzPort1, true, seeds, "tcp", "127.0.0.1", "127.0.0.1:" + hzPort1,
+                1, 1, 5, 0, 1_000));
+        HazelcastInstance hz2 = HazelcastNode.start(new HazelcastSettings(
+                clusterName, "w2", hzPort2, true, seeds, "tcp", "127.0.0.1", "127.0.0.1:" + hzPort2,
+                1, 1, 5, 0, 1_000));
+
+        BookSource fakeSource = id -> new BookSource.Fetched(
+                "Title: Book " + id + "\nAuthor: Test Author\nLanguage: English\nRelease Date: 1851\n",
+                "whale ocean captain ahab whale");
+
+        WorkerApp app1 = null;
+        WorkerApp app2 = null;
+        try {
+            // w1 = index only, w2 = search only (same topology as deploy/local/design-b)
+            WorkerConfig cfg1 = new WorkerConfig(httpPort1, Set.of("index"), "hazelcast", "hazelcast",
+                    "./target/dl1", "vm://noop", 60_000, 3, true, true);
+            WorkerConfig cfg2 = new WorkerConfig(httpPort2, Set.of("search"), "hazelcast", "hazelcast",
+                    "./target/dl2", "vm://noop", 60_000, 3, true, true);
+
+            app1 = new WorkerApp(cfg1, new NodeIdentity("w1", "w1", "127.0.0.1", 1L, Instant.now()),
+                    new HazelcastCoordination(hz1), hz1, new NoopJms(), fakeSource);
+            app2 = new WorkerApp(cfg2, new NodeIdentity("w2", "w2", "127.0.0.1", 2L, Instant.now()),
+                    new HazelcastCoordination(hz2), hz2, new NoopJms(), fakeSource);
+
+            // stop Javalin role consumers that connect to real ActiveMQ: w1 starts index role -> we keep role off for JMS consumer
+            // Actually we can put documents in w1.documents() and invoke HTTP endpoints after setting roles cleanly:
+            app1.start();
+            app2.start();
+
+            HttpClient client = HttpClient.newHttpClient();
+            Gson gson = new Gson();
+
+            // Put document in shared Hazelcast DocumentStore and index via w1 HTTP endpoint
+            app1.documents().saveIfAbsent(
+                    2701,
+                    "Title: Moby Dick\nAuthor: Herman Melville\nLanguage: English\nRelease Date: 1851\n",
+                    "whale whale whale ocean Pequod captain",
+                    "w1"
+            );
+
+            HttpResponse<String> idxResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/2701"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, idxResp.statusCode(), idxResp.body());
+
+            // Immediately query search-only node w2: /ready, /whoami, /search, /books/2701, /search/filters, /internal/index/partitions
+            HttpResponse<String> readyResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/ready")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, readyResp.statusCode(), readyResp.body());
+            Map<String, Object> readyJson = gson.fromJson(readyResp.body(), Map.class);
+            assertEquals(Boolean.TRUE, readyJson.get("ready"));
+
+            HttpResponse<String> whoamiResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/whoami")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, whoamiResp.statusCode());
+            Map<String, Object> whoamiJson = gson.fromJson(whoamiResp.body(), Map.class);
+            assertEquals("hazelcast", whoamiJson.get("indexBackend"));
+
+            HttpResponse<String> searchResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=whale")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, searchResp.statusCode());
+            Map<String, Object> searchJson = gson.fromJson(searchResp.body(), Map.class);
+            assertEquals(1.0, ((Number) searchJson.get("total")).doubleValue());
+
+            HttpResponse<String> bookResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/books/2701")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, bookResp.statusCode());
+            assertTrue(bookResp.body().contains("Moby Dick"));
+
+            HttpResponse<String> diagResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/internal/index/partitions")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, diagResp.statusCode(), diagResp.body());
+            Map<String, Object> diagJson = gson.fromJson(diagResp.body(), Map.class);
+            assertEquals("hazelcast", diagJson.get("backend"));
+            assertEquals(1.0, ((Number) diagJson.get("backupCount")).doubleValue());
+            assertEquals(1.0, ((Number) diagJson.get("booksIndexed")).doubleValue());
+            assertNotNull(diagJson.get("partitionsByMember"));
+
+            // Shutting down hz2 while Javalin on w2 is still up must flip /ready to HTTP 503 cleanly (no 500!)
+            hz2.shutdown();
+            HttpResponse<String> notReadyResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/ready")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(503, notReadyResp.statusCode(), notReadyResp.body());
+        } finally {
+            if (app2 != null) app2.stop();
+            if (app1 != null) app1.stop();
+            if (hz2.getLifecycleService().isRunning()) hz2.getLifecycleService().terminate();
+            if (hz1.getLifecycleService().isRunning()) hz1.getLifecycleService().terminate();
+        }
+    }
+}
