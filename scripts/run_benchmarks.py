@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run deterministic ingestion/indexing, freshness, sustained-search, and resource benchmarks.
 
-Configure workers with GUTENBERG_URL_TEMPLATE=http://<fixture-host>:8088/%d and run
+Configure workers with GUTENBERG_URL_TEMPLATE=http://<fixture-host>:8090/%d and run
 serve_benchmark_corpus.py on a host reachable by the crawler workers.
 """
 
@@ -66,7 +66,7 @@ def parse_io(value):
     return parse_size(parts[0]), parse_size(parts[1])
 
 
-def sample_docker_stats(container_names, run_id, samples, stop_event):
+def sample_docker_stats(container_names, run_id, design, scaling_configuration, samples, stop_event):
     while not stop_event.is_set():
         if container_names:
             command = ["docker", "stats", "--no-stream", "--format", "{{json .}}"] + container_names
@@ -84,15 +84,22 @@ def sample_docker_stats(container_names, run_id, samples, stop_event):
                         memory = item.get("MemUsage", "0B / 0B").split("/", 1)[0].strip()
                         samples.append({
                             "timestamp": utc_now(), "run_id": run_id,
+                            "design": design, "scaling_configuration": scaling_configuration,
                             "container": item.get("Name") or item.get("Container", ""),
                             "cpu_percent": float(cpu), "mem_working_set_mib": parse_size(memory) / (1024 ** 2),
                             "net_in_bytes": net_in, "net_out_bytes": net_out,
                             "block_read_bytes": block_read, "block_write_bytes": block_write,
                         })
                 else:
-                    samples.append({"timestamp": utc_now(), "run_id": run_id, "error": completed.stderr.strip()})
+                    samples.append({
+                        "timestamp": utc_now(), "run_id": run_id, "design": design,
+                        "scaling_configuration": scaling_configuration, "error": completed.stderr.strip(),
+                    })
             except (OSError, subprocess.TimeoutExpired) as error:
-                samples.append({"timestamp": utc_now(), "run_id": run_id, "error": str(error)})
+                samples.append({
+                    "timestamp": utc_now(), "run_id": run_id, "design": design,
+                    "scaling_configuration": scaling_configuration, "error": str(error),
+                })
         stop_event.wait(1.0)
 
 
@@ -163,6 +170,11 @@ def main():
     parser.add_argument("--search-query", default="commonterm")
     parser.add_argument("--freshness-timeout-seconds", type=int, default=120)
     parser.add_argument("--containers", default="", help="Comma-separated local Docker container names for telemetry")
+    parser.add_argument("--design", required=True, choices=("design-a", "design-b"),
+                        help="Architecture under test")
+    parser.add_argument("--scaling-configuration", required=True,
+                        choices=("baseline-2n", "3n", "4n", "process-scaling"),
+                        help="Scaling configuration label used in report artifacts")
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args()
     if args.duration_seconds < 15 or args.duration_seconds > 30:
@@ -220,7 +232,8 @@ def main():
                                                         args.freshness_timeout_seconds,
                                                         durable_times[book_id])
             freshness_rows.append({
-                "timestamp": utc_now(), "run_id": run_id, "book_id": book_id,
+                "timestamp": utc_now(), "run_id": run_id, "design": args.design,
+                "scaling_configuration": args.scaling_configuration, "book_id": book_id,
                 "ingested_at_monotonic": durable_times[book_id],
                 "indexed_at_monotonic": indexed_times[book_id],
                 "freshness_ms": freshness_ms, "search_http_status": search_result.get("status")
@@ -230,7 +243,8 @@ def main():
                 "found": freshness_ms is not None,
             })
         ingestion_rows.append({
-            "timestamp": utc_now(), "run_id": run_id, "cumulative_books": target_size,
+            "timestamp": utc_now(), "run_id": run_id, "design": args.design,
+            "scaling_configuration": args.scaling_configuration, "cumulative_books": target_size,
             "incremental_books": len(new_ids), "ingestion_elapsed_seconds": ingest_elapsed,
             "ingestion_docs_per_second": len(new_ids) / ingest_elapsed if ingest_elapsed else 0,
             "index_elapsed_seconds": index_elapsed,
@@ -268,7 +282,8 @@ def main():
                 raise RuntimeError(f"Incremental indexing failed for book {book_id}: {indexed}")
         incremental_index_elapsed = time.monotonic() - incremental_index_started
         incremental_rows.append({
-            "timestamp": utc_now(), "run_id": run_id, "baseline_books": target_size,
+            "timestamp": utc_now(), "run_id": run_id, "design": args.design,
+            "scaling_configuration": args.scaling_configuration, "baseline_books": target_size,
             "index_size_before": target_size + tier_index * args.incremental_batch_size,
             "batch_books": args.incremental_batch_size,
             "ingestion_elapsed_seconds": incremental_ingest_elapsed,
@@ -286,7 +301,8 @@ def main():
     stop_event = threading.Event()
     docker_containers = [name.strip() for name in args.containers.split(",") if name.strip()]
     telemetry_thread = threading.Thread(target=sample_docker_stats,
-                                        args=(docker_containers, run_id, resource_samples, stop_event),
+                                        args=(docker_containers, run_id, args.design,
+                                              args.scaling_configuration, resource_samples, stop_event),
                                         daemon=True)
     telemetry_thread.start()
     try:
@@ -301,24 +317,26 @@ def main():
         telemetry_thread.join(timeout=12)
 
     write_json(output_dir / "benchmark.json", {
-        "run_id": run_id, "batch_sizes": tiers, "concurrency": concurrencies,
+        "run_id": run_id, "design": args.design,
+        "scaling_configuration": args.scaling_configuration,
+        "batch_sizes": tiers, "concurrency": concurrencies,
         "ingestion_and_indexing": ingestion_rows, "freshness": freshness_rows,
         "fixed_batch_incremental_indexing": incremental_rows,
         "search_load": search_summaries, "resource_samples": resource_samples,
     })
     write_csv(output_dir / "ingestion-indexing.csv", ingestion_rows, [
-        "timestamp", "run_id", "cumulative_books", "incremental_books",
+        "timestamp", "run_id", "design", "scaling_configuration", "cumulative_books", "incremental_books",
         "ingestion_elapsed_seconds", "index_elapsed_seconds",
         "ingestion_docs_per_second", "index_docs_per_second", "estimated_postings",
         "estimated_postings_per_second",
     ])
     write_csv(output_dir / "incremental-indexing.csv", incremental_rows, [
-        "timestamp", "run_id", "baseline_books", "index_size_before", "batch_books",
+        "timestamp", "run_id", "design", "scaling_configuration", "baseline_books", "index_size_before", "batch_books",
         "ingestion_elapsed_seconds", "index_elapsed_seconds", "index_docs_per_second",
         "estimated_postings", "estimated_postings_per_second",
     ])
     write_csv(output_dir / "freshness.csv", freshness_rows, [
-        "timestamp", "run_id", "book_id", "freshness_ms", "search_http_status",
+        "timestamp", "run_id", "design", "scaling_configuration", "book_id", "freshness_ms", "search_http_status",
         "worker_id", "served_version", "found",
     ])
     write_csv(output_dir / "search-load.csv", search_observations, [
@@ -331,7 +349,7 @@ def main():
         "warmup_requests", "warmup_errors",
     ])
     write_csv(output_dir / "resources.csv", resource_samples, [
-        "timestamp", "run_id", "container", "cpu_percent", "mem_working_set_mib",
+        "timestamp", "run_id", "design", "scaling_configuration", "container", "cpu_percent", "mem_working_set_mib",
         "net_in_bytes", "net_out_bytes", "block_read_bytes", "block_write_bytes", "error",
     ])
     with open(output_dir / "benchmark.md", "w", encoding="utf-8", newline="\n") as output:

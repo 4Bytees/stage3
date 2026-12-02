@@ -23,26 +23,26 @@ services:
       NODE_ID: ${NODE_ID:?Set NODE_ID in the node1 env file}
       WORKER_ID: ${WORKER_ID:?Set WORKER_ID in the node1 env file}
       NODE_HOST: ${NODE_HOST:?Set NODE_HOST to the physical node address}
-      PORT: ${PORT:-7001}
+      PORT: ${PORT:-7080}
       ROLES: ${ROLES:-crawl,index}
       ACTIVEMQ_URL: ${ACTIVEMQ_URL:?Set ACTIVEMQ_URL to node1}
       CONSUL_ENABLED: "true"
       CONSUL_HOST: ${CONSUL_HOST:?Set CONSUL_HOST to node1}
       CONSUL_PORT: ${CONSUL_PORT:-8500}
       ADVERTISE_HOST: ${ADVERTISE_HOST:?Set ADVERTISE_HOST to a reachable address}
-      ADVERTISE_PORT: ${ADVERTISE_PORT:-7001}
+      ADVERTISE_PORT: ${ADVERTISE_PORT:-7080}
       HZ_CLUSTER_NAME: ${HZ_CLUSTER_NAME:-stage3-design-b}
       HZ_MEMBERS: ${HZ_MEMBERS:?Set comma-separated physical member addresses}
       HZ_PORT: ${HZ_PORT:-5701}
       HZ_PUBLIC_ADDRESS: ${HZ_PUBLIC_ADDRESS:?Set this member's physical IP and Hazelcast port}
       HZ_BACKUP_COUNT: ${HZ_BACKUP_COUNT:-1}
-      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-0}
+      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-3}
       HZ_INDEX_BACKUP_COUNT: ${HZ_INDEX_BACKUP_COUNT:-1}
       DOCUMENT_STORE: hazelcast
       INDEX_BACKEND: hazelcast
       GUTENBERG_URL_TEMPLATE: ${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}
     ports:
-      - "${PORT:-7001}:${PORT:-7001}"
+      - "${PORT:-7080}:${PORT:-7080}"
       - "${HZ_PORT:-5701}:${HZ_PORT:-5701}"
 
   gateway:

@@ -1,0 +1,26 @@
+{
+  "ingest": [
+    {
+      "base_url": "http://192.168.1.101:7080",
+      "worker_id": "worker-node1-a",
+      "book_id": 41
+    }
+  ],
+  "index": [
+    {
+      "base_url": "http://192.168.1.102:7081",
+      "worker_id": "worker-node2-a",
+      "book_id": 41
+    }
+  ],
+  "search": [
+    {
+      "base_url": "http://192.168.1.103:7082",
+      "worker_id": "worker-node3-a",
+      "query": "commonterm"
+    }
+  ],
+  "role_worker": {
+    "base_url": "http://192.168.1.103:7082"
+  }
+}
