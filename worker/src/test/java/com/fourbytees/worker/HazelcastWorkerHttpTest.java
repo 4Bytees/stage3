@@ -112,6 +112,11 @@ class HazelcastWorkerHttpTest {
                     .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(200, idxResp.statusCode(), idxResp.body());
 
+            HttpResponse<String> missingBookUpdate = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/999999"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(404, missingBookUpdate.statusCode(), missingBookUpdate.body());
+
             // Immediately query search-only node w2: /ready, /whoami, /search, /books/2701, /search/filters, /internal/index/partitions
             HttpResponse<String> readyResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/ready")).GET().build(),
@@ -135,6 +140,13 @@ class HazelcastWorkerHttpTest {
             assertEquals(1.0, ((Number) searchJson.get("total")).doubleValue());
             // Public /search contract must remain clean (no internal partition/diagnostics fields leaked)
             assertEquals(Set.of("query", "filters", "total", "offset", "limit", "results"), searchJson.keySet());
+
+            HttpResponse<String> emptySearchResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=notpresent")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, emptySearchResp.statusCode(), emptySearchResp.body());
+            Map<String, Object> emptySearchJson = gson.fromJson(emptySearchResp.body(), Map.class);
+            assertEquals(0.0, ((Number) emptySearchJson.get("total")).doubleValue());
 
             HttpResponse<String> filtersResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search/filters")).GET().build(),
@@ -185,6 +197,17 @@ class HazelcastWorkerHttpTest {
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/ready")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(503, notReadyResp.statusCode(), notReadyResp.body());
+
+            HttpResponse<String> failedSearchResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=whale")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(500, failedSearchResp.statusCode(), failedSearchResp.body());
+
+            hz1.shutdown();
+            HttpResponse<String> failedUpdateResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/2701"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(500, failedUpdateResp.statusCode(), failedUpdateResp.body());
         } finally {
             if (app2 != null) app2.stop();
             if (app1 != null) app1.stop();

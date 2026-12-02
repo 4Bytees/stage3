@@ -51,12 +51,29 @@ public class OutboxServiceTest {
         brokerUp.set(false);
         assertFalse(outbox.publish(2));
         assertEquals(List.of(2), documents.listUnpublishedIds());
+        assertFalse(documents.isPublished(2), "failed broker send must not confirm publication");
         assertEquals(0, sent.size());
 
         brokerUp.set(true);
         assertEquals(1, outbox.publishPending());
         assertEquals(1, sent.size());
         assertTrue(documents.listUnpublishedIds().isEmpty());
+    }
+
+    @Test
+    void unreachableBrokerDoesNotMarkDocumentPublished() throws Exception {
+        JmsSupplier unavailable = new JmsSupplier("tcp://127.0.0.1:1", 50, 2.0, 500, -1);
+        try {
+            OutboxService outbox = new OutboxService(documents,
+                    coord.<Integer, String>map(SystemConstants.MAP_BOOK_STATE),
+                    coord.keyedLock(SystemConstants.LOCKS_PUBLISH), unavailable.sender());
+            documents.saveIfAbsent(4, "h", "b", "n");
+
+            assertFalse(outbox.publish(4));
+            assertFalse(documents.isPublished(4));
+        } finally {
+            unavailable.close();
+        }
     }
 
     @Test

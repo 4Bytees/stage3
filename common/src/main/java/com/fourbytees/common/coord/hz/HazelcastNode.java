@@ -67,6 +67,7 @@ public final class HazelcastNode {
 
         if (s.cpMemberCount() > 0) {
             config.getCPSubsystemConfig().setCPMemberCount(s.cpMemberCount());
+            config.getCPSubsystemConfig().setGroupSize(s.cpMemberCount());
         }
         return config;
     }

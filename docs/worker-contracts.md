@@ -17,7 +17,7 @@ necesitan los otros bloques (Design A/B, Nginx/Consul, benchmarks).
 | `HZ_INTERFACE`, `HZ_PUBLIC_ADDRESS` | vacío | Para elegir red o publicar dirección tras NAT/Docker |
 | `HZ_BACKUP_COUNT` | 1 | Backups síncronos por partición |
 | `HZ_HEARTBEAT_SECONDS` / `HZ_MAX_NO_HEARTBEAT_SECONDS` | 2 / 15 | Velocidad de detección de caídas |
-| `HZ_CP_MEMBER_COUNT` | 0 | 0 = sin subsistema CP (decisión: solo estructuras AP) |
+| `HZ_CP_MEMBER_COUNT` | 0 | 0 disables CP; values 1 or 2 are rejected; clustered CP uses the same value (at least 3) for member count and group size |
 | `DOCUMENT_STORE` | `hazelcast` | `hazelcast` (IMap con backups) o `file` (disco local, `DATALAKE_PATH`) |
 | `INDEX_BACKEND` | `local-sqlite` | Backend de índice SPI: `local-sqlite` (Diseño A) o `hazelcast` (Diseño B) |
 | `HZ_INDEX_BACKUP_COUNT` | `HZ_BACKUP_COUNT` (1) | Backups síncronos (`>= 1`) de los `IMap` del índice en Diseño B |

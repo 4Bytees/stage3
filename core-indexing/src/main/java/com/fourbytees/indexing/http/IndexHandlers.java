@@ -5,6 +5,8 @@ import com.fourbytees.indexing.service.IndexRebuilder;
 import com.fourbytees.indexing.service.IndexingOrchestrator;
 import com.google.gson.Gson;
 import io.javalin.http.Context;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -14,6 +16,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 public class IndexHandlers {
+    private static final Logger log = LoggerFactory.getLogger(IndexHandlers.class);
+
     private final IndexingOrchestrator orchestrator;
     private final Supplier<IndexWriter> writer;
     private final IndexRebuilder rebuilder;
@@ -52,12 +56,14 @@ public class IndexHandlers {
             if (updated) {
                 json(ctx, 200, Map.of("book_id", bookId, "index", "updated"));
             } else {
-                json(ctx, 500, Map.of("error", "Could not index book"));
+                log.error("Index update returned false for book {}", bookId);
+                json(ctx, 500, Map.of("error", "Internal server error"));
             }
         } catch (java.nio.file.NoSuchFileException e) {
-            json(ctx, 404, Map.of("error", String.valueOf(e.getMessage())));
+            json(ctx, 404, Map.of("error", "Book document not found"));
         } catch (Exception e) {
-            json(ctx, 500, Map.of("error", String.valueOf(e.getMessage())));
+            log.error("Storage or indexing failure while updating book {}", bookId, e);
+            json(ctx, 500, Map.of("error", "Internal server error"));
         }
     }
 

@@ -20,6 +20,12 @@ public record HazelcastSettings(
         int cpMemberCount,
         int ledgerMaxEntries) {
 
+    public HazelcastSettings {
+        if (cpMemberCount < 0 || (cpMemberCount > 0 && cpMemberCount < 3)) {
+            throw new IllegalArgumentException("HZ_CP_MEMBER_COUNT must be 0 or at least 3");
+        }
+    }
+
     public static HazelcastSettings fromEnv(String nodeId) {
         List<String> members = new ArrayList<>();
         String raw = Env.get("HZ_MEMBERS", "");
