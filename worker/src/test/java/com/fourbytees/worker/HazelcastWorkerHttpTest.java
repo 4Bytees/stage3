@@ -194,6 +194,26 @@ class HazelcastWorkerHttpTest {
             assertEquals(1.0, ((Number) clusterJson.get("indexBackupCount")).doubleValue());
             assertNotNull(clusterJson.get("indexPartitionsByMember"));
 
+            HttpResponse<String> topologyResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/internal/diagnostics/cluster"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, topologyResp.statusCode(), topologyResp.body());
+            Map<String, Object> topologyJson = gson.fromJson(topologyResp.body(), Map.class);
+            assertEquals(271.0, ((Number) topologyJson.get("partition_count")).doubleValue());
+            assertEquals(271.0, ((Number) topologyJson.get("backup_count")).doubleValue());
+            assertEquals(0.0, ((Number) topologyJson.get("cp_member_count")).doubleValue());
+            List<Map<String, Object>> topologyMembers = (List<Map<String, Object>>) topologyJson.get("members");
+            assertEquals(2, topologyMembers.size());
+            assertTrue(topologyMembers.stream().allMatch(member ->
+                    member.containsKey("uuid") && member.containsKey("address")
+                            && member.containsKey("partition_count") && member.containsKey("backup_count")));
+            assertEquals(271.0, topologyMembers.stream()
+                    .mapToDouble(member -> ((Number) member.get("partition_count")).doubleValue()).sum());
+            assertEquals(271.0, topologyMembers.stream()
+                    .mapToDouble(member -> ((Number) member.get("backup_count")).doubleValue()).sum());
+            assertNotNull(topologyJson.get("roles"));
+            assertNotNull(topologyJson.get("crawl_queue"));
+
             HttpResponse<String> diagResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/internal/index/partitions")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());

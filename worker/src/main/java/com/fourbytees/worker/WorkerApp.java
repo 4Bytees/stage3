@@ -114,7 +114,7 @@ public final class WorkerApp {
 
         String dbPath = sqliteExtras != null ? sqliteExtras.dbPath() : null;
         final SnapshotStore store = this.snapshotStore;
-        final String publicUrl = Env.get("SNAPSHOT_PUBLIC_URL", "http://" + identity.nodeId() + ":" + config.port);
+        final String publicUrl = config.snapshotBaseUrl();
 
         // Publisher side (runs inside IndexRebuilder, under the writer lock, BEFORE the version counter moves):
         // build metadata_vN.db -> announce it (url|sha256|size) -> publish "snapshot version" N.

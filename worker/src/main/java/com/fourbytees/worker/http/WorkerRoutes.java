@@ -124,6 +124,7 @@ public class WorkerRoutes {
         app.get("/internal/index/status", index::status);
         app.get("/internal/index/partitions", this::indexPartitions);
         app.get("/internal/index/diagnostics", this::indexPartitions);
+        app.get("/internal/diagnostics/cluster", this::clusterDiagnostics);
         app.get("/internal/snapshot/{version}", this::downloadSnapshot);
 
         app.get("/health", this::health);
@@ -254,6 +255,27 @@ public class WorkerRoutes {
             return;
         }
         json(ctx, 200, hzDiagnostics.snapshot());
+    }
+
+    private void clusterDiagnostics(Context ctx) {
+        if (hzDiagnostics == null) {
+            json(ctx, 404, Map.of("error", "Cluster diagnostics are not supported by active index backend",
+                    "indexBackend", backend.name()));
+            return;
+        }
+        try {
+            Map<String, Object> topology = new LinkedHashMap<>(hzDiagnostics.clusterTopologySnapshot());
+            topology.put("clusterName", coordination.clusterInfo().clusterName());
+            topology.put("worker_id", workerId);
+            topology.put("node_host", nodeHost);
+            topology.put("roles", roles.activeRoles());
+            topology.put("role_status", roles.statuses());
+            topology.put("crawl_queue", queue.stats());
+            json(ctx, 200, topology);
+        } catch (RuntimeException e) {
+            json(ctx, 503, Map.of("error", "Cluster diagnostics unavailable",
+                    "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
     }
 
     private void ready(Context ctx) {

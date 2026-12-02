@@ -26,6 +26,8 @@ public class WorkerConfig {
     public final int consulPort;
     public final String advertiseHost;
     public final int advertisePort;
+    public final String snapshotAdvertiseHost;
+    public final int snapshotAdvertisePort;
 
     public WorkerConfig() {
         this(Env.getInt("PORT", 7000), parseRoles(Env.get("ROLES", "crawl,index,search")),
@@ -39,7 +41,11 @@ public class WorkerConfig {
                 Env.getBool("CONSUL_ENABLED", false), Env.get("CONSUL_HOST", "localhost"),
                 Env.getInt("CONSUL_PORT", 8500),
                 Env.get("ADVERTISE_HOST", Env.get("NODE_HOST", Env.get("NODE_ADDRESS", "localhost"))),
-                Env.getInt("ADVERTISE_PORT", Env.getInt("PORT", 7000)));
+                Env.getInt("ADVERTISE_PORT", Env.getInt("PORT", 7000)),
+                Env.get("SNAPSHOT_ADVERTISE_HOST",
+                        Env.get("ADVERTISE_HOST", Env.get("NODE_HOST", Env.get("NODE_ADDRESS", "localhost")))),
+                Env.getInt("SNAPSHOT_ADVERTISE_PORT",
+                        Env.getInt("ADVERTISE_PORT", Env.getInt("PORT", 7000))));
     }
 
     public WorkerConfig(int port, Set<String> initialRoles, String indexBackend, String documentStore,
@@ -55,6 +61,17 @@ public class WorkerConfig {
                         boolean traceSearch, boolean strictReady, long readyVersionTolerance,
                         String workerId, String nodeHost, boolean consulEnabled, String consulHost, int consulPort,
                         String advertiseHost, int advertisePort) {
+        this(port, initialRoles, indexBackend, documentStore, datalakePath, activeMqUrl, crawlLeaseMs,
+                crawlMaxAttempts, traceSearch, strictReady, readyVersionTolerance, workerId, nodeHost,
+                consulEnabled, consulHost, consulPort, advertiseHost, advertisePort, advertiseHost, advertisePort);
+    }
+
+    public WorkerConfig(int port, Set<String> initialRoles, String indexBackend, String documentStore,
+                        String datalakePath, String activeMqUrl, long crawlLeaseMs, int crawlMaxAttempts,
+                        boolean traceSearch, boolean strictReady, long readyVersionTolerance,
+                        String workerId, String nodeHost, boolean consulEnabled, String consulHost, int consulPort,
+                        String advertiseHost, int advertisePort, String snapshotAdvertiseHost,
+                        int snapshotAdvertisePort) {
         this.port = port;
         this.initialRoles = initialRoles;
         this.indexBackend = indexBackend;
@@ -76,6 +93,18 @@ public class WorkerConfig {
         this.consulPort = consulPort;
         this.advertiseHost = advertiseHost;
         this.advertisePort = advertisePort;
+        String fallbackSnapshotHost = advertiseHost == null || advertiseHost.isBlank()
+                ? "localhost" : advertiseHost.trim();
+        this.snapshotAdvertiseHost = snapshotAdvertiseHost == null || snapshotAdvertiseHost.isBlank()
+                ? fallbackSnapshotHost : snapshotAdvertiseHost.trim();
+        if (snapshotAdvertisePort < 1 || snapshotAdvertisePort > 65_535) {
+            throw new IllegalArgumentException("SNAPSHOT_ADVERTISE_PORT must be between 1 and 65535");
+        }
+        this.snapshotAdvertisePort = snapshotAdvertisePort;
+    }
+
+    public String snapshotBaseUrl() {
+        return "http://" + snapshotAdvertiseHost + ":" + snapshotAdvertisePort;
     }
 
     public static Set<String> parseRoles(String raw) {

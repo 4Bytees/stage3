@@ -1,0 +1,68 @@
+services:
+  consul:
+    image: hashicorp/consul:1.17.3
+    command: ["agent", "-dev", "-client=0.0.0.0"]
+    ports:
+      - "${CONSUL_PORT:-8500}:8500"
+
+  activemq:
+    image: apache/activemq-classic:5.18.3
+    ports:
+      - "61616:61616"
+      - "8161:8161"
+    volumes:
+      - activemq_data:/opt/activemq/data
+
+  worker:
+    build:
+      context: ../../..
+      dockerfile: worker/Dockerfile
+    depends_on:
+      - activemq
+    environment:
+      NODE_ID: ${NODE_ID:?Set NODE_ID in the node1 env file}
+      WORKER_ID: ${WORKER_ID:?Set WORKER_ID in the node1 env file}
+      NODE_HOST: ${NODE_HOST:?Set NODE_HOST to the physical node address}
+      PORT: ${PORT:-7001}
+      ROLES: ${ROLES:-crawl,index}
+      ACTIVEMQ_URL: ${ACTIVEMQ_URL:?Set ACTIVEMQ_URL to node1}
+      CONSUL_ENABLED: "true"
+      CONSUL_HOST: ${CONSUL_HOST:?Set CONSUL_HOST to node1}
+      CONSUL_PORT: ${CONSUL_PORT:-8500}
+      ADVERTISE_HOST: ${ADVERTISE_HOST:?Set ADVERTISE_HOST to a reachable address}
+      ADVERTISE_PORT: ${ADVERTISE_PORT:-7001}
+      SNAPSHOT_ADVERTISE_HOST: ${SNAPSHOT_ADVERTISE_HOST:?Set snapshot host to a physical IP}
+      SNAPSHOT_ADVERTISE_PORT: ${SNAPSHOT_ADVERTISE_PORT:-7001}
+      HZ_CLUSTER_NAME: ${HZ_CLUSTER_NAME:-stage3-design-a}
+      HZ_MEMBERS: ${HZ_MEMBERS:?Set comma-separated physical member addresses}
+      HZ_PORT: ${HZ_PORT:-5701}
+      HZ_PUBLIC_ADDRESS: ${HZ_PUBLIC_ADDRESS:?Set this member's physical IP and Hazelcast port}
+      HZ_BACKUP_COUNT: ${HZ_BACKUP_COUNT:-1}
+      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-0}
+      DOCUMENT_STORE: hazelcast
+      INDEX_BACKEND: local-sqlite
+      GUTENBERG_URL_TEMPLATE: ${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}
+      SQLITE_DB_PATH: /data/index.db
+      SNAPSHOT_DIR: /data/snapshots
+      READY_VERSION_TOLERANCE: ${READY_VERSION_TOLERANCE:-0}
+      PUBLISH_INTERVAL_MS: ${PUBLISH_INTERVAL_MS:-15000}
+    ports:
+      - "${PORT:-7001}:${PORT:-7001}"
+      - "${HZ_PORT:-5701}:${HZ_PORT:-5701}"
+    volumes:
+      - worker_data:/data
+
+  gateway:
+    build:
+      context: ../../..
+      dockerfile: deploy/gateway/Dockerfile
+    depends_on:
+      - consul
+    environment:
+      CONSUL_ADDR: "consul:8500"
+    ports:
+      - "7000:80"
+
+volumes:
+  activemq_data:
+  worker_data:

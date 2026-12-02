@@ -48,13 +48,13 @@ services:
     <<: *worker
     hostname: w1
     expose: ["7000"]
-    environment: {<<: *env, NODE_ID: w1, WORKER_ID: worker-w1, NODE_HOST: w1, ADVERTISE_HOST: w1, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000", SNAPSHOT_PUBLIC_URL: "http://w1:7000"}
+    environment: {<<: *env, NODE_ID: w1, WORKER_ID: worker-w1, NODE_HOST: w1, ADVERTISE_HOST: w1, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000"}
     volumes: ["w1_data:/data"]
   w2:
     <<: *worker
     hostname: w2
     expose: ["7000"]
-    environment: {<<: *env, NODE_ID: w2, WORKER_ID: worker-w2, NODE_HOST: w2, ADVERTISE_HOST: w2, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000", SNAPSHOT_PUBLIC_URL: "http://w2:7000"}
+    environment: {<<: *env, NODE_ID: w2, WORKER_ID: worker-w2, NODE_HOST: w2, ADVERTISE_HOST: w2, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000"}
     volumes: ["w2_data:/data"]
   w3:
     <<: *worker
