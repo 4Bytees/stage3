@@ -231,9 +231,10 @@ public final class HazelcastIndexWriter implements IndexWriter {
 
         diagnostics.recordBookMutations(allReceipts);
         BookMutationSummary summary = summarize(bookId, generation, newTermFreqs.size(), staleRemovedCount, allReceipts, t0);
-        log.info("HZ_INDEX_MUTATION coordinatorNode={} bookId={} gen={} termsUpserted={} staleTermsRemoved={} partitions={} ownerMutations={} elapsedMs={}",
+        log.info("HZ_INDEX_MUTATION coordinatorNode={} bookId={} gen={} termsUpserted={} staleTermsRemoved={} partitions={} ownerMutations={} ownerUuids={} elapsedMs={}",
                 localNodeId, bookId, generation, summary.termsUpserted(), summary.staleTermsRemoved(),
-                summary.partitionsTouched().size(), summary.mutationsByOwnerNode(), summary.elapsedMs());
+                summary.partitionsTouched().size(), summary.mutationsByOwnerNode(), summary.memberUuidsByNode(),
+                summary.elapsedMs());
         return summary;
     }
 

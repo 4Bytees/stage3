@@ -22,6 +22,9 @@ necesitan los otros bloques (Design A/B, Nginx/Consul, benchmarks).
 | `INDEX_BACKEND` | `local-sqlite` | Backend de índice SPI: `local-sqlite` (Diseño A) o `hazelcast` (Diseño B) |
 | `HZ_INDEX_BACKUP_COUNT` | `HZ_BACKUP_COUNT` (1) | Backups síncronos (`>= 1`) de los `IMap` del índice en Diseño B |
 | `HZ_INDEX_MIN_MEMBERS` | 1 | Mínimo de miembros del clúster exigidos por `/ready` en Diseño B |
+| `HZ_INDEX_REQUIRE_CLUSTER_SAFE` | `true` | Si es `true`, `/ready` exige `isClusterSafe()` además de `isLocalMemberSafe()` |
+| `HZ_INDEX_FAIL_READY_ON_PARTITION_LOSS` | `true` | Si es `true`, `/ready` devuelve 503 tras pérdida real de particiones hasta rebuild |
+| `HZ_INDEX_MAP_PREFIX` | `hz-idx` | Prefijo de los mapas distribuidos del índice en Diseño B (`hz-idx-*`) |
 | `SQLITE_DB_PATH` / `SQLITE_READ_POOL` | `./data/index.db` / 4 | SQLite local y conexiones de solo lectura persistentes |
 | `GUTENBERG_URL_TEMPLATE` | URL de Gutenberg | Plantilla con `%d` (útil para un mirror o para tests) |
 | `CRAWL_LEASE_MS` / `CRAWL_MAX_ATTEMPTS` | 120000 / 3 | Lease de una tarea de crawl y reintentos |

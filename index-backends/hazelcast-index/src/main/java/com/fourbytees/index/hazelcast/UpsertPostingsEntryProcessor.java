@@ -22,6 +22,8 @@ import java.util.Map;
 public final class UpsertPostingsEntryProcessor
         implements EntryProcessor<String, TermPostings, MutationReceipt>, HazelcastInstanceAware, DataSerializable {
 
+    private static final long serialVersionUID = 1L;
+
     private int bookId;
     private int singleFrequency;
     private Map<String, Integer> frequenciesByTerm;

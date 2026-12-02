@@ -93,8 +93,6 @@ class HazelcastWorkerHttpTest {
             app2 = new WorkerApp(cfg2, new NodeIdentity("w2", "w2", "127.0.0.1", 2L, Instant.now()),
                     new HazelcastCoordination(hz2), hz2, new NoopJms(), fakeSource);
 
-            // stop Javalin role consumers that connect to real ActiveMQ: w1 starts index role -> we keep role off for JMS consumer
-            // Actually we can put documents in w1.documents() and invoke HTTP endpoints after setting roles cleanly:
             app1.start();
             app2.start();
 
@@ -135,12 +133,29 @@ class HazelcastWorkerHttpTest {
             assertEquals(200, searchResp.statusCode());
             Map<String, Object> searchJson = gson.fromJson(searchResp.body(), Map.class);
             assertEquals(1.0, ((Number) searchJson.get("total")).doubleValue());
+            // Public /search contract must remain clean (no internal partition/diagnostics fields leaked)
+            assertEquals(Set.of("query", "filters", "total", "offset", "limit", "results"), searchJson.keySet());
+
+            HttpResponse<String> filtersResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search/filters")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, filtersResp.statusCode());
+            Map<String, Object> filtersJson = gson.fromJson(filtersResp.body(), Map.class);
+            assertEquals(List.of("en"), filtersJson.get("languages"));
 
             HttpResponse<String> bookResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/books/2701")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, bookResp.statusCode());
             assertTrue(bookResp.body().contains("Moby Dick"));
+
+            HttpResponse<String> clusterResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/internal/cluster")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, clusterResp.statusCode());
+            Map<String, Object> clusterJson = gson.fromJson(clusterResp.body(), Map.class);
+            assertEquals(1.0, ((Number) clusterJson.get("indexBackupCount")).doubleValue());
+            assertNotNull(clusterJson.get("indexPartitionsByMember"));
 
             HttpResponse<String> diagResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/internal/index/partitions")).GET().build(),
@@ -151,6 +166,18 @@ class HazelcastWorkerHttpTest {
             assertEquals(1.0, ((Number) diagJson.get("backupCount")).doubleValue());
             assertEquals(1.0, ((Number) diagJson.get("booksIndexed")).doubleValue());
             assertNotNull(diagJson.get("partitionsByMember"));
+
+            // Trigger /internal/index/rebuild on w1 and verify w2 still serves cleanly right after generation swap
+            HttpResponse<String> rebuildResp = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/rebuild"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, rebuildResp.statusCode(), rebuildResp.body());
+            HttpResponse<String> postRebuildSearch = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=whale")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, postRebuildSearch.statusCode());
+            Map<String, Object> postRebuildJson = gson.fromJson(postRebuildSearch.body(), Map.class);
+            assertEquals(1.0, ((Number) postRebuildJson.get("total")).doubleValue());
 
             // Shutting down hz2 while Javalin on w2 is still up must flip /ready to HTTP 503 cleanly (no 500!)
             hz2.shutdown();

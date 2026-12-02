@@ -7,7 +7,6 @@ import com.fourbytees.common.spi.SearchBackend;
 import com.hazelcast.config.MapConfig;
 import org.junit.jupiter.api.Test;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -29,7 +28,6 @@ class HazelcastMultiNodeClusterTest {
 
             HazelcastIndexDiagnostics diag1 = cluster.diagnostics(0);
             HazelcastIndexDiagnostics diag2 = cluster.diagnostics(1);
-            HazelcastIndexDiagnostics diag3 = cluster.diagnostics(2);
 
             // Verify backupCount=1 and CP subsystem is disabled (0)
             String postingsMapName = cluster.store(0).postingsMap(cluster.store(0).activeGeneration()).getName();

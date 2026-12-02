@@ -245,17 +245,21 @@ public final class HazelcastIndexDiagnostics {
 
     public Map<String, Integer> primaryPartitionsByMember() {
         Map<String, Integer> counts = new TreeMap<>();
-        if (!hazelcast.getLifecycleService().isRunning()) {
-            return counts;
-        }
-        for (Member member : hazelcast.getCluster().getMembers()) {
-            counts.put(memberLabel(member), 0);
-        }
-        for (Partition partition : hazelcast.getPartitionService().getPartitions()) {
-            Member owner = partition.getOwner();
-            if (owner != null) {
-                counts.merge(memberLabel(owner), 1, Integer::sum);
+        try {
+            if (!hazelcast.getLifecycleService().isRunning()) {
+                return counts;
             }
+            for (Member member : hazelcast.getCluster().getMembers()) {
+                counts.put(memberLabel(member), 0);
+            }
+            for (Partition partition : hazelcast.getPartitionService().getPartitions()) {
+                Member owner = partition.getOwner();
+                if (owner != null) {
+                    counts.merge(memberLabel(owner), 1, Integer::sum);
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("Could not read primary partition distribution (instance shutting down?): {}", e.toString());
         }
         return counts;
     }
@@ -312,19 +316,37 @@ public final class HazelcastIndexDiagnostics {
         writes.put("mutationsByOwnerNode", ownerMutations);
 
         long version = readiness.hazelcastRunning() ? safeIndexVersion() : -1L;
+        long activeGen = -1L;
+        int booksIndexed = 0;
+        int termsIndexed = 0;
+        double estimatedSizeMb = 0.0;
+        long localOwnedMem = 0L;
+        long localBackupMem = 0L;
+        if (readiness.hazelcastRunning()) {
+            try {
+                activeGen = store.activeGeneration();
+                booksIndexed = store.booksCount();
+                termsIndexed = store.termsCount();
+                estimatedSizeMb = round2(store.sizeMb());
+                localOwnedMem = store.localOwnedMemoryBytes();
+                localBackupMem = store.localBackupMemoryBytes();
+            } catch (RuntimeException e) {
+                log.debug("Could not read store stats during snapshot (instance shutting down?): {}", e.toString());
+            }
+        }
 
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("backend", HazelcastIndexBackendFactory.NAME);
         root.put("nodeId", nodeId);
         root.put("ready", readiness.ready());
         root.put("backupCount", config.backupCount());
-        root.put("activeGeneration", readiness.hazelcastRunning() ? store.activeGeneration() : -1L);
+        root.put("activeGeneration", activeGen);
         root.put("indexVersion", version);
-        root.put("booksIndexed", readiness.hazelcastRunning() ? store.booksCount() : 0);
-        root.put("termsIndexed", readiness.hazelcastRunning() ? store.termsCount() : 0);
-        root.put("estimatedSizeMb", round2(store.sizeMb()));
-        root.put("localOwnedMemoryBytes", store.localOwnedMemoryBytes());
-        root.put("localBackupMemoryBytes", store.localBackupMemoryBytes());
+        root.put("booksIndexed", booksIndexed);
+        root.put("termsIndexed", termsIndexed);
+        root.put("estimatedSizeMb", estimatedSizeMb);
+        root.put("localOwnedMemoryBytes", localOwnedMem);
+        root.put("localBackupMemoryBytes", localBackupMem);
         root.put("localPartitions", readiness.localPartitions());
         root.put("totalPartitions", readiness.totalPartitions());
         root.put("partitionsByMember", byMember);
@@ -442,26 +464,29 @@ public final class HazelcastIndexDiagnostics {
         }
     }
 
+    void handlePartitionLost(int partitionId, int lostBackupCount, boolean allReplicasLost, Object source) {
+        // In Hazelcast, PartitionLostEvent fires whenever replica 0..lostBackupCount disappears.
+        // Like MapPartitionAwareService, actual data loss for maps with backupCount=B only occurs
+        // when lostBackupCount >= B (or allReplicasInPartitionLost() == true). When lostBackupCount < B,
+        // a synchronous backup replica survived and was promoted to primary with zero data loss.
+        boolean dataLost = allReplicasLost || lostBackupCount >= config.backupCount();
+        if (!dataLost) {
+            long promoted = backupPromotionsCount.incrementAndGet();
+            log.info("HZ_BACKUP_PROMOTED node={} partitionId={} lostReplicaIndex={} configuredBackups={} totalPromoted={}",
+                    nodeId, partitionId, lostBackupCount, config.backupCount(), promoted);
+            return;
+        }
+        long totalLost = partitionLostCount.incrementAndGet();
+        criticalPartitionLostCount.incrementAndGet();
+        log.error("HZ_PARTITION_LOST node={} partitionId={} lostBackupCount={} configuredBackups={} allReplicasLost={} source={} totalLost={}",
+                nodeId, partitionId, lostBackupCount, config.backupCount(), allReplicasLost, source, totalLost);
+    }
+
     private final class IndexPartitionLostListener implements PartitionLostListener {
         @Override
         public void partitionLost(PartitionLostEvent event) {
-            // In Hazelcast, PartitionLostEvent fires whenever replica 0..lostBackupCount disappears.
-            // Like MapPartitionAwareService, actual data loss for maps with backupCount=B only occurs
-            // when lostBackupCount >= B (or allReplicasInPartitionLost() == true). When lostBackupCount < B,
-            // a synchronous backup replica survived and was promoted to primary with zero data loss.
-            boolean dataLost = event.allReplicasInPartitionLost()
-                    || event.getLostBackupCount() >= config.backupCount();
-            if (!dataLost) {
-                long promoted = backupPromotionsCount.incrementAndGet();
-                log.info("HZ_BACKUP_PROMOTED node={} partitionId={} lostReplicaIndex={} configuredBackups={} totalPromoted={}",
-                        nodeId, event.getPartitionId(), event.getLostBackupCount(), config.backupCount(), promoted);
-                return;
-            }
-            long totalLost = partitionLostCount.incrementAndGet();
-            criticalPartitionLostCount.incrementAndGet();
-            log.error("HZ_PARTITION_LOST node={} partitionId={} lostBackupCount={} configuredBackups={} allReplicasLost={} source={} totalLost={}",
-                    nodeId, event.getPartitionId(), event.getLostBackupCount(), config.backupCount(),
-                    event.allReplicasInPartitionLost(), event.getEventSource(), totalLost);
+            handlePartitionLost(event.getPartitionId(), event.getLostBackupCount(),
+                    event.allReplicasInPartitionLost(), event.getEventSource());
         }
     }
 }

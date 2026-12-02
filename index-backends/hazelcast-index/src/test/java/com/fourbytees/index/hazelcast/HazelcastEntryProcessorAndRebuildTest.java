@@ -1,6 +1,5 @@
 package com.fourbytees.index.hazelcast;
 
-import com.fourbytees.common.model.Book;
 import com.fourbytees.common.model.BookMetadata;
 import com.fourbytees.common.model.SearchResult;
 import com.fourbytees.common.parser.BodyTokenizer;
@@ -237,6 +236,51 @@ class HazelcastEntryProcessorAndRebuildTest {
             assertEquals(0, reader.search("discardedterm", null, null, null, 0, 10).total());
             assertEquals(1, reader.search("rebuiltfresh", null, null, null, 0, 10).total());
             assertEquals(Set.of("es"), Set.copyOf(reader.availableLanguages()));
+        }
+    }
+
+    @Test
+    void configRejectsInvalidBackupCountOrMinMembers() {
+        assertThrows(IllegalArgumentException.class, () -> new HazelcastIndexConfig("hz-idx", 0, 1, true, true));
+        assertThrows(IllegalArgumentException.class, () -> new HazelcastIndexConfig("hz-idx", -1, 1, true, true));
+        assertThrows(IllegalArgumentException.class, () -> new HazelcastIndexConfig("hz-idx", 1, 0, true, true));
+        HazelcastIndexConfig cfg = new HazelcastIndexConfig("  ", 2, 1, true, true);
+        assertEquals(HazelcastIndexConfig.DEFAULT_MAP_PREFIX, cfg.mapPrefix());
+        assertEquals(2, cfg.backupCount());
+    }
+
+    @Test
+    void criticalPartitionLossDegradesReadinessUntilCleanRebuildRecovers() throws Exception {
+        try (HazelcastTestCluster cluster = new HazelcastTestCluster(1, 1)) {
+            HazelcastIndexWriter writer = cluster.writer(0);
+            SearchBackend reader = cluster.backends.get(0).reader();
+            HazelcastIndexDiagnostics diag = cluster.diagnostics(0);
+
+            assertTrue(reader.isHealthy());
+
+            // Replica 0 lost while backupCount=1 -> backup promoted with zero data loss; readiness stays healthy
+            diag.handlePartitionLost(7, 0, false, "test-member");
+            assertEquals(1L, diag.backupPromotionsCount());
+            assertEquals(0L, diag.partitionLostCount());
+            assertTrue(reader.isHealthy());
+
+            // lostBackupCount >= backupCount -> real data loss; readiness MUST flip to unhealthy (503)
+            diag.handlePartitionLost(7, 1, false, "test-member");
+            assertEquals(1L, diag.partitionLostCount());
+            assertEquals(1L, diag.criticalPartitionLostCount());
+            assertFalse(reader.isHealthy(), "critical partition loss must mark backend unhealthy");
+
+            // Full clean rebuild restores readiness
+            RebuildSession session = writer.beginRebuild();
+            session.saveBookIndex(
+                    new BookMetadata(500, "Recovered Book", "Author", "en", 2024),
+                    BodyTokenizer.tokenize("recovered").postings()
+            );
+            session.commit();
+
+            assertEquals(0L, diag.criticalPartitionLostCount());
+            assertTrue(reader.isHealthy(), "clean rebuild must restore readiness after critical partition loss");
+            assertEquals(1, reader.search("recovered", null, null, null, 0, 10).total());
         }
     }
 }

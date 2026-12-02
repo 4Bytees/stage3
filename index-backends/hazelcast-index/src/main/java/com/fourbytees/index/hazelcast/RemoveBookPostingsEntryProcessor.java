@@ -18,6 +18,8 @@ import java.util.Map;
 public final class RemoveBookPostingsEntryProcessor
         implements EntryProcessor<String, TermPostings, MutationReceipt>, HazelcastInstanceAware, DataSerializable {
 
+    private static final long serialVersionUID = 1L;
+
     private int bookId;
     private transient HazelcastInstance hazelcastInstance;
 

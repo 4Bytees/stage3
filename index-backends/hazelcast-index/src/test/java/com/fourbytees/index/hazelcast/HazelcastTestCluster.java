@@ -21,7 +21,6 @@ final class HazelcastTestCluster implements AutoCloseable {
     final List<IndexBackend> backends = new ArrayList<>();
     private final HazelcastIndexConfig indexConfig;
     private final int basePort;
-    private final int backupCount;
 
     HazelcastTestCluster(int memberCount, int backupCount) {
         this(memberCount, backupCount, 1);
@@ -29,7 +28,6 @@ final class HazelcastTestCluster implements AutoCloseable {
 
     HazelcastTestCluster(int memberCount, int backupCount, int minClusterMembers) {
         this.clusterName = "test-hz-b-" + UUID.randomUUID().toString().substring(0, 8);
-        this.backupCount = backupCount;
         this.basePort = 15700 + Math.abs(clusterName.hashCode() % 3000);
         this.indexConfig = new HazelcastIndexConfig("hz-idx", backupCount, minClusterMembers, true, true);
 

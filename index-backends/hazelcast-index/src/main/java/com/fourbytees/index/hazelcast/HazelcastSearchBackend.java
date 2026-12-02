@@ -52,25 +52,38 @@ public final class HazelcastSearchBackend implements SearchBackend {
         }
         String term = normalized.get();
 
-        long gen = store.activeGeneration();
-        IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
+        TermPostings postings = null;
+        Map<Integer, StoredBook> candidateBooks = Collections.emptyMap();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long gen = store.activeGeneration();
+            IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
 
-        Partition partition = hazelcast.getPartitionService().getPartition(term);
-        Member owner = partition != null ? partition.getOwner() : null;
-        boolean localPartition = owner != null && owner.localMember();
+            Partition partition = hazelcast.getPartitionService().getPartition(term);
+            Member owner = partition != null ? partition.getOwner() : null;
+            boolean localPartition = owner != null && owner.localMember();
 
-        long t0 = System.nanoTime();
-        TermPostings postings = postingsMap.get(term);
-        long lookupLatencyNs = System.nanoTime() - t0;
-        diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
+            long t0 = System.nanoTime();
+            postings = postingsMap.get(term);
+            long lookupLatencyNs = System.nanoTime() - t0;
+            if (attempt == 0) {
+                diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
+            }
 
-        if (postings == null || postings.isEmpty()) {
-            return new SearchResult(Collections.emptyList(), 0);
+            if (postings == null || postings.isEmpty()) {
+                if (attempt == 0 && store.activeGeneration() != gen) {
+                    continue;
+                }
+                return new SearchResult(Collections.emptyList(), 0);
+            }
+
+            Set<Integer> candidateIds = postings.bookIds();
+            candidateBooks = store.booksMap(gen).getAll(candidateIds);
+            if (candidateBooks.size() < candidateIds.size() && attempt == 0 && store.activeGeneration() != gen) {
+                continue;
+            }
+            break;
         }
-
-        Set<Integer> candidateIds = postings.bookIds();
-        Map<Integer, StoredBook> candidateBooks = store.booksMap(gen).getAll(candidateIds);
-        if (candidateBooks.isEmpty()) {
+        if (postings == null || postings.isEmpty() || candidateBooks.isEmpty()) {
             return new SearchResult(Collections.emptyList(), 0);
         }
 
