@@ -66,7 +66,12 @@ class DesignAVsDesignBEquivalenceTest {
                             "pride pride manners society london"),
                     // Book 77 will be re-indexed below to verify update equivalence too
                     new CorpusDoc(new BookMetadata(77, "Mutable Draft", "Draft Author", "it", 1920),
-                            "obsoleteword voyage voyage")
+                            "obsoleteword voyage voyage"),
+                    // Edge cases: year == 0 (excluded from availableYears) and empty postings (stopwords/numbers only)
+                    new CorpusDoc(new BookMetadata(88, "Zero Year Tome", "Luis Camoes", "pt", 0),
+                            "voyage ocean"),
+                    new CorpusDoc(new BookMetadata(89, "Stopwords Only Book", "Dutch Author", "nl", 1750),
+                            "the and or 12345 999")
             );
 
             for (CorpusDoc doc : corpus) {
@@ -90,8 +95,8 @@ class DesignAVsDesignBEquivalenceTest {
                     assertEquals(readerA.availableLanguages(), readerB.availableLanguages(), "availableLanguages");
                     assertEquals(readerA.availableYears(), readerB.availableYears(), "availableYears");
 
-                    // 2. Book lookup by ID (/books/{id}) including existing, re-indexed, null-field, and missing IDs
-                    for (int id : List.of(1, 5, 10, 12, 15, 20, 25, 30, 40, 50, 77, 99, 9999)) {
+                    // 2. Book lookup by ID (/books/{id}) including existing, re-indexed, null-field, zero-year, empty-postings, and missing IDs
+                    for (int id : List.of(1, 5, 10, 12, 15, 20, 25, 30, 40, 50, 77, 88, 89, 99, 9999)) {
                         assertOptionalBooksEqual(readerA.getBookById(id), readerB.getBookById(id), "bookId=" + id);
                     }
 
@@ -112,7 +117,7 @@ class DesignAVsDesignBEquivalenceTest {
                     };
                     String[] authors = {null, "", "   ", "verne", "JULES", "Austen", "cervantes", "Nobody"};
                     String[] languages = {null, "", "en", "EN", "fr", "es", "de", "pt"};
-                    Integer[] years = {null, 1813, 1870, 1615, 1920, 2099};
+                    Integer[] years = {null, 0, 1813, 1870, 1615, 1750, 1920, 2099};
 
                     for (String q : queries) {
                         assertSearchEquivalent(readerA, readerB, q, null, null, null, 0, 20);
@@ -138,9 +143,9 @@ class DesignAVsDesignBEquivalenceTest {
                         }
                     }
 
-                    // Explicit check of tie-break order on "voyage": 5 (freq 5), then 10, 30, 50 (all freq 3), then 15, 99 (freq 1)
+                    // Explicit check of tie-break order on "voyage": 5 (freq 5), then 10, 30, 50 (all freq 3), then 15, 88, 99 (freq 1)
                     SearchResult voyage = readerB.search("voyage", null, null, null, 0, 20);
-                    assertEquals(List.of(5, 10, 30, 50, 15, 99),
+                    assertEquals(List.of(5, 10, 30, 50, 15, 88, 99),
                             voyage.books().stream().map(Book::getBook_id).toList());
                 }
             } finally {

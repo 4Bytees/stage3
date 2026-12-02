@@ -15,6 +15,8 @@ import java.util.Map;
 public final class RefCountDeltaEntryProcessor<K>
         implements EntryProcessor<K, Integer, Integer>, DataSerializable {
 
+    private static final long serialVersionUID = 1L;
+
     private int delta;
 
     public RefCountDeltaEntryProcessor() {
