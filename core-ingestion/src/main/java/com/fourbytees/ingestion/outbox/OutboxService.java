@@ -19,14 +19,23 @@ public class OutboxService {
     private final KeyValueStore<Integer, String> bookState;
     private final KeyedLock publishLock;
     private final JmsSupplier.Sender sender;
+    private final String workerId;
+    private final String nodeHost;
     private final Gson gson = new Gson();
 
     public OutboxService(DocumentStore documents, KeyValueStore<Integer, String> bookState,
                          KeyedLock publishLock, JmsSupplier.Sender sender) {
+        this(documents, bookState, publishLock, sender, "unknown", "unknown");
+    }
+
+    public OutboxService(DocumentStore documents, KeyValueStore<Integer, String> bookState,
+                         KeyedLock publishLock, JmsSupplier.Sender sender, String workerId, String nodeHost) {
         this.documents = documents;
         this.bookState = bookState;
         this.publishLock = publishLock;
         this.sender = sender;
+        this.workerId = workerId;
+        this.nodeHost = nodeHost;
     }
 
     public boolean publish(int bookId) {
@@ -42,10 +51,12 @@ public class OutboxService {
             BookDownloaded event = new BookDownloaded(UUID.randomUUID().toString(), bookId, "document:" + bookId);
             sender.send(SystemConstants.QUEUE_BOOKS_DOWNLOADED, gson.toJson(event), true);
             documents.markPublished(bookId);
-            log.info("Published BookDownloaded for book {} (event {})", bookId, event.getEvent_id());
+            log.info("Published BookDownloaded worker_id={} node_host={} book_id={} event_id={}",
+                    workerId, nodeHost, bookId, event.getEvent_id());
             return true;
         } catch (Exception e) {
-            log.warn("Could not publish BookDownloaded for book {}: {} (will retry)", bookId, e.toString());
+            log.warn("Could not publish BookDownloaded worker_id={} node_host={} book_id={}: {} (will retry)",
+                    workerId, nodeHost, bookId, e.toString());
             return false;
         } finally {
             publishLock.unlock(bookId);

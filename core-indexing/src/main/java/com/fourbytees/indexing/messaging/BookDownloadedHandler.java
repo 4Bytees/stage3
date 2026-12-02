@@ -25,38 +25,57 @@ public class BookDownloadedHandler {
     private final KeyValueStore<Integer, Integer> retries;
     private final KeyValueStore<Integer, String> bookState;
     private final IndexingConfig config;
+    private final String workerId;
+    private final String nodeHost;
     private final Gson gson = new Gson();
 
     public BookDownloadedHandler(IndexingOrchestrator orchestrator, KeyValueStore<Integer, Integer> retries,
                                  KeyValueStore<Integer, String> bookState, IndexingConfig config) {
+        this(orchestrator, retries, bookState, config, "unknown", "unknown");
+    }
+
+    public BookDownloadedHandler(IndexingOrchestrator orchestrator, KeyValueStore<Integer, Integer> retries,
+                                 KeyValueStore<Integer, String> bookState, IndexingConfig config,
+                                 String workerId, String nodeHost) {
         this.orchestrator = orchestrator;
         this.retries = retries;
         this.bookState = bookState;
         this.config = config;
+        this.workerId = workerId;
+        this.nodeHost = nodeHost;
     }
 
     public Decision handle(String payload) {
         int bookId = -1;
+        String eventId = "unknown";
         try {
             BookDownloaded event = gson.fromJson(payload, BookDownloaded.class);
             if (event == null) {
                 return poison(bookId, "empty payload");
             }
             bookId = event.getBook_id();
+            eventId = event.getEvent_id();
+            log.info("JMS index task started worker_id={} node_host={} book_id={} event_id={}",
+                    workerId, nodeHost, bookId, eventId);
             IndexingResult result = orchestrator.indexDownloadedBook(bookId);
             switch (result) {
                 case INDEXED, ALREADY_INDEXED -> {
                     retries.remove(bookId);
+                    log.info("JMS index task completed worker_id={} node_host={} book_id={} event_id={} result={}",
+                            workerId, nodeHost, bookId, eventId, result);
                     return new Decision(Action.ACK, bookId, null);
                 }
                 default -> {
+                    log.info("JMS index task deferred worker_id={} node_host={} book_id={} event_id={} result={}",
+                            workerId, nodeHost, bookId, eventId, result);
                     return new Decision(Action.RECOVER, bookId, null);
                 }
             }
         } catch (com.google.gson.JsonParseException e) {
             return poison(bookId, "malformed JSON: " + e.getMessage());
         } catch (Exception e) {
-            log.error("Failed to index book {}", bookId, e);
+            log.error("JMS index task failed worker_id={} node_host={} book_id={} event_id={}",
+                    workerId, nodeHost, bookId, eventId, e);
             return failure(bookId, e);
         }
     }
