@@ -40,7 +40,7 @@ public class SqliteSearchBackend implements SearchBackend {
             FROM postings p
             JOIN books b ON p.book_id = b.book_id
             WHERE p.term = ?
-              AND (? IS NULL OR LOWER(b.author) LIKE ?)
+              AND (? IS NULL OR LOWER(b.author) LIKE ? ESCAPE '\\')
               AND (? IS NULL OR LOWER(b.language) = ?)
               AND (? IS NULL OR b.year = ?)
             ORDER BY p.freq DESC, b.book_id ASC
@@ -52,7 +52,7 @@ public class SqliteSearchBackend implements SearchBackend {
             FROM postings p
             JOIN books b ON p.book_id = b.book_id
             WHERE p.term = ?
-              AND (? IS NULL OR LOWER(b.author) LIKE ?)
+              AND (? IS NULL OR LOWER(b.author) LIKE ? ESCAPE '\\')
               AND (? IS NULL OR LOWER(b.language) = ?)
               AND (? IS NULL OR b.year = ?)
             """;
@@ -167,7 +167,7 @@ public class SqliteSearchBackend implements SearchBackend {
             return new SearchResult(Collections.emptyList(), 0);
         }
         String authorPattern = authorFilter != null && !authorFilter.isBlank()
-                ? "%" + authorFilter.trim().toLowerCase() + "%" : null;
+                ? "%" + escapeLikeLiteral(authorFilter.trim().toLowerCase()) + "%" : null;
         String lang = languageFilter != null && !languageFilter.isBlank() ? languageFilter.trim().toLowerCase() : null;
 
         return withConnection(conn -> {
@@ -211,6 +211,10 @@ public class SqliteSearchBackend implements SearchBackend {
             ps.setNull(6, Types.INTEGER);
             ps.setNull(7, Types.INTEGER);
         }
+    }
+
+    private static String escapeLikeLiteral(String value) {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
     private static Book readBook(ResultSet rs) throws SQLException {

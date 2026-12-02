@@ -17,11 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class BookDownloadedConsumer implements Runnable {
     private static final Logger log = LoggerFactory.getLogger(BookDownloadedConsumer.class);
+    static final long INITIAL_RECONNECT_DELAY_MS = 1_000L;
+    static final long MAX_RECONNECT_DELAY_MS = 30_000L;
 
     private final JmsSupplier jms;
     private final IndexingConfig config;
     private final BookDownloadedHandler handler;
     private final AtomicBoolean running;
+    private long reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 
     public BookDownloadedConsumer(JmsSupplier jms, IndexingConfig config, BookDownloadedHandler handler,
                                   AtomicBoolean running) {
@@ -39,14 +42,23 @@ public class BookDownloadedConsumer implements Runnable {
             } catch (JMSException e) {
                 log.warn("JMS consumer lost its connection ({}); reconnecting.", e.toString());
                 jms.reset();
-                sleep(1000);
+                sleep(reconnectDelayMs);
+                reconnectDelayMs = nextReconnectDelay(reconnectDelayMs);
             } catch (RuntimeException e) {
                 log.warn("JMS consumer error: {}", e.toString());
                 jms.reset();
-                sleep(1000);
+                sleep(reconnectDelayMs);
+                reconnectDelayMs = nextReconnectDelay(reconnectDelayMs);
             }
         }
         log.info("JMS consumer thread ended");
+    }
+
+    static long nextReconnectDelay(long currentDelayMs) {
+        if (currentDelayMs >= MAX_RECONNECT_DELAY_MS / 2) {
+            return MAX_RECONNECT_DELAY_MS;
+        }
+        return currentDelayMs * 2;
     }
 
     private void consumeUntilStopped() throws JMSException {
@@ -55,6 +67,7 @@ public class BookDownloadedConsumer implements Runnable {
             Destination queue = session.createQueue(SystemConstants.QUEUE_BOOKS_DOWNLOADED);
             try (MessageConsumer consumer = session.createConsumer(queue)) {
                 log.info("JMS consumer listening on {}", SystemConstants.QUEUE_BOOKS_DOWNLOADED);
+                reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
                 while (running.get() && !Thread.currentThread().isInterrupted()) {
                     Message message = consumer.receive(config.receiveTimeoutMs);
                     if (message instanceof TextMessage text) {

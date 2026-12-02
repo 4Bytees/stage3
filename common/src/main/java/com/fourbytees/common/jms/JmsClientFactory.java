@@ -9,6 +9,7 @@ import javax.jms.JMSException;
 public class JmsClientFactory {
     public static Connection createConnection(String brokerUrl) throws JMSException {
         ActiveMQConnectionFactory factory = new ActiveMQConnectionFactory(brokerUrl);
+        factory.setAlwaysSyncSend(true);
         Connection conn = factory.createConnection();
         conn.start();
         return conn;
@@ -21,6 +22,7 @@ public class JmsClientFactory {
             long maxDelayMs,
             int maximumRedeliveries) throws JMSException {
         ActiveMQConnectionFactory factory = new ActiveMQConnectionFactory(brokerUrl);
+        factory.setAlwaysSyncSend(true);
 
         RedeliveryPolicy policy = new RedeliveryPolicy();
         policy.setInitialRedeliveryDelay(initialDelayMs);
