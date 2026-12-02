@@ -82,11 +82,13 @@ class HazelcastWorkerHttpTest {
         WorkerApp app1 = null;
         WorkerApp app2 = null;
         try {
-            // w1 = index only, w2 = search only (same topology as deploy/local/design-b)
-            WorkerConfig cfg1 = new WorkerConfig(httpPort1, Set.of("index"), "hazelcast", "hazelcast",
-                    "./target/dl1", "vm://noop", 60_000, 3, true, true);
+            // w1 = crawl+index, w2 = search only (same topology as deploy/local/design-b)
+            WorkerConfig cfg1 = new WorkerConfig(httpPort1, Set.of("crawl", "index"), "hazelcast", "hazelcast",
+                    "./target/dl1", "vm://noop", 60_000, 3, true, true, 0L,
+                    "worker-w1", "node-host-1", false, "localhost", 8500, "127.0.0.1", httpPort1);
             WorkerConfig cfg2 = new WorkerConfig(httpPort2, Set.of("search"), "hazelcast", "hazelcast",
-                    "./target/dl2", "vm://noop", 60_000, 3, true, true);
+                    "./target/dl2", "vm://noop", 60_000, 3, true, true, 0L,
+                    "worker-w2", "node-host-2", false, "localhost", 8500, "127.0.0.1", httpPort2);
 
             app1 = new WorkerApp(cfg1, new NodeIdentity("w1", "w1", "127.0.0.1", 1L, Instant.now()),
                     new HazelcastCoordination(hz1), hz1, new NoopJms(), fakeSource);
@@ -98,6 +100,19 @@ class HazelcastWorkerHttpTest {
 
             HttpClient client = HttpClient.newHttpClient();
             Gson gson = new Gson();
+
+            HttpResponse<String> indexOnlyReady = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/ready")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(503, indexOnlyReady.statusCode(), indexOnlyReady.body());
+            assertTrue(indexOnlyReady.body().contains("search role is not active"));
+
+            HttpResponse<String> ingestList = client.send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/ingest/list")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, ingestList.statusCode(), ingestList.body());
+            assertEquals("worker-w1", ingestList.headers().firstValue("X-Worker-Id").orElseThrow());
+            assertEquals("node-host-1", ingestList.headers().firstValue("X-Node-Host").orElseThrow());
 
             // Put document in shared Hazelcast DocumentStore and index via w1 HTTP endpoint
             app1.documents().saveIfAbsent(
@@ -111,6 +126,9 @@ class HazelcastWorkerHttpTest {
                     .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/2701"))
                     .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(200, idxResp.statusCode(), idxResp.body());
+            assertEquals("worker-w1", idxResp.headers().firstValue("X-Worker-Id").orElseThrow());
+            assertEquals("node-host-1", idxResp.headers().firstValue("X-Node-Host").orElseThrow());
+            assertEquals("1", idxResp.headers().firstValue("X-Served-Version").orElseThrow());
 
             HttpResponse<String> missingBookUpdate = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/999999"))
@@ -136,6 +154,9 @@ class HazelcastWorkerHttpTest {
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=whale")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, searchResp.statusCode());
+            assertEquals("worker-w2", searchResp.headers().firstValue("X-Worker-Id").orElseThrow());
+            assertEquals("node-host-2", searchResp.headers().firstValue("X-Node-Host").orElseThrow());
+            assertEquals("1", searchResp.headers().firstValue("X-Served-Version").orElseThrow());
             Map<String, Object> searchJson = gson.fromJson(searchResp.body(), Map.class);
             assertEquals(1.0, ((Number) searchJson.get("total")).doubleValue());
             // Public /search contract must remain clean (no internal partition/diagnostics fields leaked)
@@ -152,6 +173,7 @@ class HazelcastWorkerHttpTest {
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search/filters")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, filtersResp.statusCode());
+            assertEquals("1", filtersResp.headers().firstValue("X-Served-Version").orElseThrow());
             Map<String, Object> filtersJson = gson.fromJson(filtersResp.body(), Map.class);
             assertEquals(List.of("en"), filtersJson.get("languages"));
 
@@ -159,6 +181,9 @@ class HazelcastWorkerHttpTest {
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/books/2701")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, bookResp.statusCode());
+            assertEquals("worker-w2", bookResp.headers().firstValue("X-Worker-Id").orElseThrow());
+            assertEquals("node-host-2", bookResp.headers().firstValue("X-Node-Host").orElseThrow());
+            assertEquals("1", bookResp.headers().firstValue("X-Served-Version").orElseThrow());
             assertTrue(bookResp.body().contains("Moby Dick"));
 
             HttpResponse<String> clusterResp = client.send(HttpRequest.newBuilder()

@@ -30,6 +30,8 @@ public class CrawlRole implements Role {
     private final DocumentStore documents;
     private final OutboxService outbox;
     private final TaskLedger ledger;
+    private final String workerId;
+    private final String nodeHost;
     private final int threads;
     private final long pollMs;
     private final long outboxSweepMs;
@@ -42,17 +44,34 @@ public class CrawlRole implements Role {
     public CrawlRole(NodeIdentity identity, CrawlTaskQueue queue, BookSource source, DocumentStore documents,
                      OutboxService outbox, TaskLedger ledger) {
         this(identity, queue, source, documents, outbox, ledger,
-                Env.getInt("CRAWL_THREADS", 2), Env.getLong("CRAWL_POLL_MS", 500), Env.getLong("OUTBOX_SWEEP_MS", 5000));
+                Env.getInt("CRAWL_THREADS", 2), Env.getLong("CRAWL_POLL_MS", 500),
+                Env.getLong("OUTBOX_SWEEP_MS", 5000), identity.nodeId(), identity.address());
+    }
+
+    public CrawlRole(NodeIdentity identity, CrawlTaskQueue queue, BookSource source, DocumentStore documents,
+                     OutboxService outbox, TaskLedger ledger, String workerId, String nodeHost) {
+        this(identity, queue, source, documents, outbox, ledger,
+                Env.getInt("CRAWL_THREADS", 2), Env.getLong("CRAWL_POLL_MS", 500),
+                Env.getLong("OUTBOX_SWEEP_MS", 5000), workerId, nodeHost);
     }
 
     public CrawlRole(NodeIdentity identity, CrawlTaskQueue queue, BookSource source, DocumentStore documents,
                      OutboxService outbox, TaskLedger ledger, int threads, long pollMs, long outboxSweepMs) {
+        this(identity, queue, source, documents, outbox, ledger, threads, pollMs, outboxSweepMs,
+                identity.nodeId(), identity.address());
+    }
+
+    private CrawlRole(NodeIdentity identity, CrawlTaskQueue queue, BookSource source, DocumentStore documents,
+                      OutboxService outbox, TaskLedger ledger, int threads, long pollMs, long outboxSweepMs,
+                      String workerId, String nodeHost) {
         this.identity = identity;
         this.queue = queue;
         this.source = source;
         this.documents = documents;
         this.outbox = outbox;
         this.ledger = ledger;
+        this.workerId = workerId;
+        this.nodeHost = nodeHost;
         this.threads = Math.max(1, threads);
         this.pollMs = pollMs;
         this.outboxSweepMs = outboxSweepMs;
@@ -134,6 +153,8 @@ public class CrawlRole implements Role {
     }
 
     void execute(CrawlTask task) {
+        log.info("Crawl task started worker_id={} node_host={} book_id={} task_id={}",
+                workerId, nodeHost, task.bookId(), task.taskId());
         try (TaskLedger.Scope scope = ledger.begin(SystemConstants.TASK_CRAWL, task.bookId(), task.taskId())) {
             try {
                 if (!documents.exists(task.bookId())) {
@@ -148,6 +169,8 @@ public class CrawlRole implements Role {
                     scope.detail("lease lost before completion (another node took over)");
                 }
                 processed.incrementAndGet();
+                log.info("Crawl task completed worker_id={} node_host={} book_id={} task_id={}",
+                        workerId, nodeHost, task.bookId(), task.taskId());
             } catch (BookNotFoundException e) {
                 scope.fail(e.getMessage());
                 queue.fail(task, e.getMessage(), false);
@@ -161,6 +184,8 @@ public class CrawlRole implements Role {
                 queue.fail(task, e.toString(), true);
                 failed.incrementAndGet();
                 log.warn("Crawl of book {} failed: {}", task.bookId(), e.toString());
+                log.warn("Crawl task failed worker_id={} node_host={} book_id={} task_id={}",
+                        workerId, nodeHost, task.bookId(), task.taskId());
             }
         }
     }

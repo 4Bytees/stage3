@@ -31,6 +31,7 @@ import com.fourbytees.ingestion.role.CrawlRole;
 import com.fourbytees.ingestion.source.BookSource;
 import com.fourbytees.search.role.SearchRole;
 import com.fourbytees.worker.config.WorkerConfig;
+import com.fourbytees.worker.discovery.ConsulServiceRegistrar;
 import com.fourbytees.worker.http.WorkerRoutes;
 import com.fourbytees.worker.role.RoleManager;
 import io.javalin.Javalin;
@@ -61,6 +62,8 @@ public final class WorkerApp {
     private final OutboxService outbox;
     private final SnapshotStore snapshotStore;
     private final AtomicLong lastFreshnessMs = new AtomicLong(-1L);
+    private final ConsulServiceRegistrar consulRegistrar;
+    private boolean consulRegistered;
     private final long publishIntervalMs;
     private final KeyValueStore<String, String> indexMetaRef;
     private java.util.concurrent.ScheduledExecutorService publishLoop;
@@ -72,6 +75,13 @@ public final class WorkerApp {
         this.identity = identity;
         this.coordination = coordination;
         this.jms = jms;
+        if (!config.strictReady) {
+            log.warn("READY_STRICT=false is deprecated and does not disable index-version readiness checks");
+        }
+        this.consulRegistrar = config.consulEnabled
+                ? new ConsulServiceRegistrar(config.consulHost, config.consulPort,
+                "search-worker", effectiveWorkerId(), config.advertiseHost, config.advertisePort)
+                : null;
 
         this.ledger = new TaskLedger(identity, coordination.<String, LedgerEntry>map(SystemConstants.MAP_TASK_LEDGER));
         this.documents = createDocumentStore();
@@ -89,8 +99,10 @@ public final class WorkerApp {
         this.queue = new CrawlTaskQueue(coordination.<Integer, CrawlTask>map(SystemConstants.MAP_CRAWL_TASKS),
                 config.crawlLeaseMs, config.crawlMaxAttempts);
         OutboxService outbox = new OutboxService(documents, bookState,
-                coordination.keyedLock(SystemConstants.LOCKS_PUBLISH), jms.sender());
-        this.crawlRole = new CrawlRole(identity, queue, bookSource, documents, outbox, ledger);
+                coordination.keyedLock(SystemConstants.LOCKS_PUBLISH), jms.sender(),
+                effectiveWorkerId(), effectiveNodeHost());
+        this.crawlRole = new CrawlRole(identity, queue, bookSource, documents, outbox, ledger,
+                effectiveWorkerId(), effectiveNodeHost());
 
         IndexingConfig indexingConfig = new IndexingConfig();
         BookIndexedPublisher publisher = new BookIndexedPublisher(
@@ -123,7 +135,8 @@ public final class WorkerApp {
                 indexingConfig.writerLockLeaseMs, indexingConfig.rebuildLockLeaseMs, ledger,
                 dbPath, snapshotPublisher);
         BookDownloadedHandler handler = new BookDownloadedHandler(orchestrator,
-                coordination.<Integer, Integer>map(SystemConstants.MAP_BOOK_RETRIES), bookState, indexingConfig);
+                coordination.<Integer, Integer>map(SystemConstants.MAP_BOOK_RETRIES), bookState, indexingConfig,
+                effectiveWorkerId(), effectiveNodeHost());
         this.indexRole = new IndexRole(indexingConfig, jms, handler, orchestrator);
 
         // Consumer side: resolve where to download version N from, via the announcement in Hazelcast.
@@ -203,9 +216,13 @@ public final class WorkerApp {
         roles.watchAssignments();
         roles.setRoles(config.initialRoles);
         javalin.start(config.port);
+        if (consulRegistrar != null) {
+            consulRegistrar.register();
+            consulRegistered = true;
+        }
         startPublishLoop();
         log.info("Worker {} listening on port {} with roles {} (index backend {}, documents: {})",
-                identity.nodeId(), config.port, roles.activeRoles(), backend.name(), documents.describe());
+                effectiveWorkerId(), config.port, roles.activeRoles(), backend.name(), documents.describe());
     }
 
     private static long snapshotVersion(KeyValueStore<String, String> indexMeta) {
@@ -252,6 +269,23 @@ public final class WorkerApp {
         rebuilder.shutdown();
         backend.close();
         jms.close();
+        if (consulRegistered) {
+            try {
+                consulRegistrar.deregister();
+            } catch (RuntimeException e) {
+                log.warn("Could not deregister worker {} from Consul: {}", effectiveWorkerId(), e.toString());
+            }
+            consulRegistered = false;
+        }
+    }
+
+    private String effectiveWorkerId() {
+        return config.workerId.isBlank() ? identity.nodeId() : config.workerId;
+    }
+
+    private String effectiveNodeHost() {
+        if (!config.nodeHost.isBlank()) return config.nodeHost;
+        return identity.address() == null || identity.address().isBlank() ? identity.hostname() : identity.address();
     }
 
     public RoleManager roles() { return roles; }
