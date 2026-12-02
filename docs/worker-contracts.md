@@ -36,6 +36,8 @@ A single `worker.jar` runs crawler, indexer, and search roles. Role selection is
 | `CONSUL_ENABLED` | false | Register this worker with the local Consul agent |
 | `CONSUL_HOST` / `CONSUL_PORT` | `localhost` / 8500 | Consul agent address |
 | `ADVERTISE_HOST` / `ADVERTISE_PORT` | node address / `PORT` | Address Consul uses for the worker and `/ready` check |
+| `SNAPSHOT_ADVERTISE_HOST` | `ADVERTISE_HOST` | Physical host/IP announced for Design A snapshot downloads |
+| `SNAPSHOT_ADVERTISE_PORT` | `ADVERTISE_PORT` | Reachable HTTP port announced for Design A snapshots |
 
 ## HTTP endpoints
 
@@ -50,6 +52,7 @@ A single `worker.jar` runs crawler, indexer, and search roles. Role selection is
 | `GET /whoami` | all | Worker identity, roles, backend, index version, ledger, and cluster |
 | `GET /internal/roles`, `POST/PUT /internal/roles` | all | Change local roles or assign roles to another `NODE_ID` without recompiling |
 | `GET /internal/index/partitions` | all | Design B partition, lookup, rebalance, and backup diagnostics |
+| `GET /internal/diagnostics/cluster` | all | Design B active member UUIDs, addresses, primary/backup partition counts, CP members, roles, and crawl queue |
 | `GET /internal/cluster` | all | Hazelcast members |
 | `GET /internal/ledger`, `/internal/ledger/matrix` | all | Per-node task execution evidence |
 
@@ -75,3 +78,8 @@ SQLite copy; indexers publish versioned snapshots and search workers download, v
 Design B stores postings, books, book-term relationships, and facets in partitioned Hazelcast `IMap`s
 with synchronous backups. Both implementations expose `IndexWriter` and `SearchBackend`; the latter's
 `servedVersion()` is used by readiness and response tracing.
+
+On physical Design A deployments, every index worker announces snapshots using
+`http://<SNAPSHOT_ADVERTISE_HOST>:<SNAPSHOT_ADVERTISE_PORT>/internal/snapshot/<version>`.
+Set these values to routable node addresses; container DNS names are only suitable for a
+single-host Compose network.
