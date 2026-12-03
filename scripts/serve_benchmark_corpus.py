@@ -45,7 +45,7 @@ class CorpusHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.bind, args.port), CorpusHandler)
     print(f"Serving deterministic corpus on http://{args.bind}:{args.port}/<book-id>", flush=True)

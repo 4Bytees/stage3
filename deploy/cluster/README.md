@@ -7,11 +7,25 @@ cluster. Build the repository on each host so the local Compose files can build 
 ## Ports and topology
 
 Node 1 runs the Consul agent, ActiveMQ, gateway, and one worker. The public gateway listens on
-TCP `7000`; the node 1 worker uses `7001` to avoid a port collision. Nodes 2–4 run the worker
-profile and normally listen on `7000`. Every worker exposes Hazelcast TCP port `5701`.
-Allow node-to-node traffic on the Hazelcast port, worker HTTP ports, and ActiveMQ `61616`.
-Allow Consul `8500` only from trusted cluster hosts. ActiveMQ's web console on `8161` is
-published for lab administration; firewall it from untrusted networks.
+TCP `7000`; worker HTTP ports are `7080`–`7083` (one distinct port per physical host). Every
+Hazelcast member listens on TCP `5701`. Permit only the required source/destination pairs in
+the lab firewall:
+
+| Port(s) | Protocol | Purpose | Required reachability |
+|---|---|---|---|
+| `7000` | TCP | Public Nginx gateway | Clients to node 1 |
+| `7080`–`7083` | TCP | Worker HTTP, readiness, and Design A snapshots | Consul and peer workers to each advertised worker |
+| `5701` (or configured `HZ_PORT`) | TCP | Hazelcast member and TCP/IP discovery | Every Hazelcast member to every other member |
+| `61616` | TCP | ActiveMQ broker | Workers to node 1 |
+| `8500` | TCP | Consul HTTP API and health checks | Workers and gateway to node 1; restrict to trusted hosts |
+| `8300` | TCP/UDP | Consul server RPC (multi-server deployments only) | Consul servers to Consul servers |
+| `8301` | TCP/UDP | Consul LAN gossip | Consul agents to Consul agents |
+| `8090` | TCP | Deterministic corpus fixture server | Crawler workers to the fixture host |
+| `8161` | TCP | ActiveMQ administration console (optional) | Administrators only; do not expose publicly |
+
+The supplied single-host Consul `-dev` profile uses the HTTP API on `8500`; ports `8300` and
+`8301` are listed for deployments that replace it with multi-agent Consul servers. Do not expose
+Consul server RPC or gossip ports outside the trusted cluster network.
 
 `HZ_MEMBERS` must contain the same comma-separated physical `IP:5701` addresses on every node.
 `HZ_PUBLIC_ADDRESS` is each local worker's own physical `IP:5701`. `ACTIVEMQ_URL` and
@@ -44,8 +58,12 @@ docker compose --env-file .env.node4.example -f docker-compose.worker.yml up --b
 
 Run only the command corresponding to the local host. The example files use
 `192.168.1.101` through `192.168.1.104`; edit all addresses consistently for the lab network.
-Design B enables one synchronous index backup by default. The optional CP subsystem stays
-disabled (`HZ_CP_MEMBER_COUNT=0`); if enabled, configure at least three CP members.
+All example nodes configure `HZ_CP_MEMBER_COUNT=3`, the minimum CP quorum size. At least three
+CP-capable Hazelcast members must be available for CP operations. Design B uses
+`HZ_BACKUP_COUNT=1` and `HZ_INDEX_BACKUP_COUNT=1`: each index partition has one synchronous
+backup. Setting the index backup count to `2` is an available durability/capacity trade-off but
+requires more memory and cluster capacity. Design A also uses one backup for Hazelcast
+coordination maps; this does not replicate the local SQLite file itself.
 
 Use `docker compose ... down` on each host to stop its profile. Keep the node 1 Consul and
 ActiveMQ services available while other workers are expected to register and process events.
