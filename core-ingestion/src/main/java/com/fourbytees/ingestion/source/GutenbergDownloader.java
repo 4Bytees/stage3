@@ -8,21 +8,35 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class GutenbergDownloader implements BookSource {
     public static final String DEFAULT_TEMPLATE = "https://www.gutenberg.org/cache/epub/%d/pg%d.txt";
+    private static final Duration DEFAULT_DOWNLOAD_TIMEOUT = Duration.ofSeconds(30);
 
     private final HttpClient client;
     private final String template;
     private final int maxAttempts;
+    private final Duration downloadTimeout;
 
     public GutenbergDownloader() {
         this(Env.get("GUTENBERG_URL_TEMPLATE", DEFAULT_TEMPLATE), Env.getInt("DOWNLOAD_MAX_ATTEMPTS", 3));
     }
 
     public GutenbergDownloader(String template, int maxAttempts) {
+        this(template, maxAttempts, DEFAULT_DOWNLOAD_TIMEOUT);
+    }
+
+    GutenbergDownloader(String template, int maxAttempts, Duration downloadTimeout) {
         this.template = template;
         this.maxAttempts = Math.max(1, maxAttempts);
+        if (downloadTimeout.isZero() || downloadTimeout.isNegative()) {
+            throw new IllegalArgumentException("Download timeout must be positive");
+        }
+        this.downloadTimeout = downloadTimeout;
         this.client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .followRedirects(HttpClient.Redirect.NORMAL)
@@ -41,11 +55,11 @@ public class GutenbergDownloader implements BookSource {
     public Fetched fetch(int bookId) throws IOException, InterruptedException {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(urlFor(bookId)))
-                .timeout(Duration.ofSeconds(30))
+                .timeout(downloadTimeout)
                 .GET()
                 .build();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = sendWithBodyDeadline(request);
             int status = response.statusCode();
             if (status == 404) {
                 throw new BookNotFoundException(bookId);
@@ -59,6 +73,33 @@ public class GutenbergDownloader implements BookSource {
             Thread.sleep(1000L * attempt);
         }
         throw new IOException("Unknown error while downloading book " + bookId);
+    }
+
+    private HttpResponse<String> sendWithBodyDeadline(HttpRequest request) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<String>> exchange =
+                client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        CompletableFuture<HttpResponse<String>> deadline = exchange.copy()
+                .orTimeout(downloadTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            return deadline.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof TimeoutException) {
+                throw new java.net.http.HttpTimeoutException(
+                        "HTTP response body exceeded " + downloadTimeout.toMillis() + " ms");
+            }
+            if (cause instanceof IOException ioException) {
+                throw ioException;
+            }
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IOException("HTTP download failed", cause);
+        } finally {
+            if (!exchange.isDone()) {
+                exchange.cancel(true);
+            }
+        }
     }
 
     public static Fetched split(String fullText) {

@@ -18,10 +18,28 @@ x-worker: &worker
     SQLITE_DB_PATH: /data/index.db
     SNAPSHOT_DIR: /data/snapshots
     READY_STRICT: "true"
+    READY_VERSION_TOLERANCE: "0"
     TRACE_SEARCH: "true"
     JVM_MAX_HEAP: 512m
+    CONSUL_ENABLED: "true"
+    CONSUL_HOST: consul
+    CONSUL_PORT: "8500"
 
 services:
+  consul:
+    image: hashicorp/consul:1.17.3
+    command: ["agent", "-dev", "-client=0.0.0.0", "-ui"]
+    expose: ["8500"]
+
+  gateway:
+    build:
+      context: ../../..
+      dockerfile: deploy/gateway/Dockerfile
+    depends_on: [consul, w3, w4]
+    environment:
+      CONSUL_ADDR: consul:8500
+    ports: ["7000:80"]
+
   activemq:
     image: apache/activemq-classic:5.18.3
     ports: ["8161:8161"]
@@ -29,26 +47,26 @@ services:
   w1:
     <<: *worker
     hostname: w1
-    ports: ["7001:7000"]
-    environment: {<<: *env, NODE_ID: w1, ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000", SNAPSHOT_PUBLIC_URL: "http://w1:7000"}
+    expose: ["7000"]
+    environment: {<<: *env, NODE_ID: w1, WORKER_ID: worker-w1, NODE_HOST: w1, ADVERTISE_HOST: w1, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000"}
     volumes: ["w1_data:/data"]
   w2:
     <<: *worker
     hostname: w2
-    ports: ["7002:7000"]
-    environment: {<<: *env, NODE_ID: w2, ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000", SNAPSHOT_PUBLIC_URL: "http://w2:7000"}
+    expose: ["7000"]
+    environment: {<<: *env, NODE_ID: w2, WORKER_ID: worker-w2, NODE_HOST: w2, ADVERTISE_HOST: w2, ADVERTISE_PORT: "7000", ROLES: "crawl,index", PUBLISH_INTERVAL_MS: "15000"}
     volumes: ["w2_data:/data"]
   w3:
     <<: *worker
     hostname: w3
-    ports: ["7003:7000"]
-    environment: {<<: *env, NODE_ID: w3, ROLES: "search"}
+    expose: ["7000"]
+    environment: {<<: *env, NODE_ID: w3, WORKER_ID: worker-w3, NODE_HOST: w3, ADVERTISE_HOST: w3, ADVERTISE_PORT: "7000", ROLES: "search"}
     volumes: ["w3_data:/data"]
   w4:
     <<: *worker
     hostname: w4
-    ports: ["7004:7000"]
-    environment: {<<: *env, NODE_ID: w4, ROLES: "search"}
+    expose: ["7000"]
+    environment: {<<: *env, NODE_ID: w4, WORKER_ID: worker-w4, NODE_HOST: w4, ADVERTISE_HOST: w4, ADVERTISE_PORT: "7000", ROLES: "search"}
     volumes: ["w4_data:/data"]
 
 volumes:

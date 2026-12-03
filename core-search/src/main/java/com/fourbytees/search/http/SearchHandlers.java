@@ -113,7 +113,7 @@ public class SearchHandlers {
         try {
             result = backend.get().search(q, author, lang, year, offset, limit);
         } catch (Exception e) {
-            log.error("Unexpected failure while executing /search", e);
+            log.error("Storage or backend failure while executing /search", e);
             ApiErrors.internalServerError(ctx, gson);
             return;
         }

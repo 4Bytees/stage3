@@ -12,6 +12,9 @@ activemq-data/
 *.log
 results/runs/*
 !results/runs/.gitkeep
+docs/benchmarks/runs/*
+!docs/benchmarks/runs/.gitkeep
+report/generated/
 target/
 *.class
 *.db

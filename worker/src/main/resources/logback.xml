@@ -1,9 +1,8 @@
 <configuration>
-    <!-- nodeId comes from the NODE_ID system property set by Main (or the NODE_ID environment variable);
-         taskId and requestId come from the MDC and are empty outside a task / request. -->
+    <!-- nodeId comes from the NODE_ID system property; task, request, worker, and host values come from MDC. -->
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>
-            <pattern>%d{HH:mm:ss.SSS} %-5level node=${NODE_ID:-?} task=%X{taskId:--} req=%X{requestId:--} [%thread] %logger{20} - %msg%n</pattern>
+            <pattern>%d{HH:mm:ss.SSS} %-5level node=${NODE_ID:-?} worker=%X{worker_id:--} host=%X{node_host:--} task=%X{taskId:--} req=%X{requestId:--} [%thread] %logger{20} - %msg%n</pattern>
         </encoder>
     </appender>
     <logger name="com.hazelcast" level="WARN"/>

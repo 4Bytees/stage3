@@ -1,0 +1,262 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  pdftitle={Stage 3 Distributed Search Engine — 4Bytees}
+}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+
+\title{Stage 3: Distributed Search Engine}
+\author{4Bytees}
+\date{Academic Year 2025--2026}
+
+\begin{document}
+
+\maketitle
+
+\section*{1. Cover Page}
+\addcontentsline{toc}{section}{1. Cover Page}
+\textbf{Course:} [Course name to be confirmed] (ULPGC)\\
+\textbf{Academic year:} 2025--2026\\
+\textbf{Project title:} Distributed Search Engine --- Stage 3\\
+\textbf{Group name:} 4Bytees\\
+\textbf{Repository:} \url{https://github.com/4Bytees/stage_3}\\
+\textbf{Demonstration video:} \href{https://www.youtube.com/watch?v=REPLACE_WITH_VIDEO_ID}
+{[Stage 3] Search Engine Project 4Bytees (ULPGC)}
+
+\vspace{1em}
+\begin{tabular}{ll}
+\textbf{Student} & \textbf{Student ID}\\
+Lucas Rodríguez Hernández & [Student ID to be completed]\\
+Javier Bolívar García-Izquierdo & [Student ID to be completed]\\
+June Argoitia Aguirrezabalaga & [Student ID to be completed]\\
+Sara Dévora Ortega & [Student ID to be completed]\\
+\end{tabular}
+
+\textit{Submission note: complete the four student IDs and replace the video URL placeholder.
+The requested repository URL is retained here; verify its spelling before submission.}
+
+\newpage
+\tableofcontents
+\newpage
+
+\section*{2. Objectives and alternatives}
+\addcontentsline{toc}{section}{2. Objectives and alternatives}
+Stage 3 extends the Stage 2 engine with multi-host deployment, explicit worker attribution,
+strict readiness, dynamic discovery, controlled experiments, and evidence generation. The
+evaluation compares two index placement strategies under the same deterministic corpus and
+search workload:
+\begin{itemize}
+  \item \textbf{Design A:} per-worker local SQLite indexes distributed as versioned snapshots.
+  \item \textbf{Design B:} a partitioned Hazelcast in-memory index with synchronous backups.
+\end{itemize}
+
+The Stage 2 technical corrections carried forward into this evaluation were:
+\begin{enumerate}
+  \item Validate \texttt{HZ\_CP\_MEMBER\_COUNT} as either disabled or at least three, and apply it to
+        Hazelcast's CP group size.
+  \item Use synchronous JMS producer sends so successful enqueue responses are not returned
+        before broker acknowledgement.
+  \item Replace fixed-delay index-consumer reconnection with bounded exponential backoff and
+        reset the delay after recovery.
+  \item Log index failures with context while returning safe, non-sensitive HTTP error messages.
+  \item Apply the Gutenberg download timeout to the complete response body and cancel overdue
+        exchanges.
+  \item Treat author-filter \%, \_, and backslash characters literally in SQLite LIKE
+        queries.
+  \item Add focused regression tests for CP sizing, reconnect behavior, download deadlines,
+        search filtering, index error handling, and related asynchronous paths.
+\end{enumerate}
+
+The comparison is intended to determine whether snapshot distribution or distributed in-memory
+partitioning best satisfies the measured latency, freshness, throughput, resource, and
+failure-recovery requirements for the tested laboratory load. No architecture decision should
+be inferred from synthetic generator data.
+
+\section*{3. Deployment and coordination}
+\addcontentsline{toc}{section}{3. Deployment and coordination}
+
+\subsection*{Design A architecture}
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,align=center,minimum width=2.7cm,minimum height=0.9cm},
+  link/.style={-{Stealth},thick}
+]
+\node[box] (crawl) {Crawl worker\\local document access};
+\node[box,right=1.1cm of crawl] (broker) {ActiveMQ\\downloaded-book events};
+\node[box,right=1.1cm of broker] (index) {Index worker\\SQLite writer};
+\node[box,below=1.1cm of index] (snapshot) {Versioned SQLite\\snapshot endpoint};
+\node[box,left=1.1cm of snapshot] (search) {Search workers\\local SQLite copies};
+\node[box,left=1.1cm of search] (gateway) {Consul + Nginx\\public gateway};
+\node[box,above=1.0cm of index] (hz) {Hazelcast\\coordination + versions};
+\draw[link] (crawl) -- (broker);
+\draw[link] (broker) -- (index);
+\draw[link] (index) -- (snapshot);
+\draw[link] (snapshot) -- node[above,align=center]{HTTP snapshot\\download} (search);
+\draw[link] (search) -- (gateway);
+\draw[link] (index) -- (hz);
+\draw[link] (search) -- (hz);
+\end{tikzpicture}
+\end{center}
+
+\subsection*{Design B architecture}
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners,align=center,minimum width=3.0cm,minimum height=0.9cm},
+  link/.style={-{Stealth},thick}
+]
+\node[box] (gateway) {Consul + Nginx\\public gateway};
+\node[box,right=1.2cm of gateway] (workers) {Worker HTTP handlers\\crawl / index / search};
+\node[box,right=1.2cm of workers] (maps) {Hazelcast partitioned maps\\postings / books / facets};
+\node[box,below=1.2cm of maps] (backup) {Synchronous partition backups\\HZ\_INDEX\_BACKUP\_COUNT};
+\node[box,below=1.2cm of workers] (broker) {ActiveMQ\\asynchronous work events};
+\draw[link] (gateway) -- (workers);
+\draw[link] (workers) -- node[above,align=center]{map operations\\served by partition owners} (maps);
+\draw[link] (maps) -- (backup);
+\draw[link] (workers) -- (broker);
+\end{tikzpicture}
+\end{center}
+
+\subsection*{Physical hosts and replica configuration}
+The checked-in examples use documentation-only addresses; replace them with laboratory
+addresses before launch. The table describes the four-host deployment roles; actual worker roles
+are set by each host's \texttt{ROLES} environment variable.
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+Host & Services & Worker HTTP & Hazelcast\\
+\midrule
+node1 & Consul, ActiveMQ, Nginx, worker & 7080 & 5701\\
+node2 & worker & 7081 & 5701\\
+node3 & worker & 7082 & 5701\\
+node4 & worker & 7083 & 5701\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+All physical examples set \texttt{HZ\_CP\_MEMBER\_COUNT=3}. Design B defaults to one synchronous
+backup for each index partition (\texttt{HZ\_INDEX\_BACKUP\_COUNT=1}). Design A backs up Hazelcast
+coordination maps, but its SQLite files remain local; snapshot download is the mechanism for
+bringing a search copy to the published logical index version.
+
+\subsection*{Worker matrix, task ownership, and recovery}
+WORKER\_ID and NODE\_HOST identify the instance that handled each HTTP operation. The
+response headers X-Worker-Id, X-Node-Host, and X-Served-Version, along with request/task
+IDs, are captured by the worker-matrix script. Asynchronous crawling and indexing records carry
+the node and worker identity with the book/event identifier.
+
+The task ledger and Hazelcast coordination maps record task ownership and leases. A worker can
+change its crawl, index, and search roles through the internal roles API without
+restarting. Readiness is strict for search: the search role must be active, Hazelcast
+coordination must be healthy, and the index backend must meet its readiness contract. Design A
+requires the local snapshot to be at the published version (within the configured tolerance);
+Design B requires an operational member and healthy distributed index.
+
+Workers optionally register in Consul. Its HTTP /ready check controls health status, and
+Consul Template renders only passing search workers in Nginx's upstream. Public requests are
+restricted to GET /search, GET /books/\{id\}, GET /search/filters, and
+GET /gateway/health; internal routes, /ready, and /metrics are not proxied. The physical
+network requirements, including worker ports 7080--7083, Hazelcast 5701, ActiveMQ 61616,
+Consul 8500/8300/8301, gateway 7000, and corpus server 8090, are listed in
+deploy/cluster/README.md.
+
+\section*{4. Experimental method}
+\addcontentsline{toc}{section}{4. Experimental method}
+The benchmark fixture serves deterministic plain-text books at port 8090. Every document has a
+shared query term and an ID-specific term used as a visibility ground truth. The default corpus
+tiers are 10, 25, 50, and 100 books, with a fixed incremental batch added at each growth step.
+The search workload warms the service before measured windows and uses sustained 15-second
+windows at concurrency 1, 8, and 16 by default.
+
+The baseline is two physical nodes; the additional configurations are three nodes, four nodes,
+and process scaling. Run each configuration for both designs while holding fixture corpus,
+queries, worker roles, Docker resource settings, and gateway path constant. Record host
+specifications, software versions, exact run\_id, configuration, and UTC timestamps in the
+laboratory log before interpreting results.
+
+Measurements include durable ingestion throughput, indexing documents and estimated postings
+per second, incremental indexing cost, time from durable ingestion to successful search
+visibility, request throughput, mean/p50/p95/p99/maximum latency, errors, and concurrent CPU,
+memory, network, and block I/O telemetry. The scripts do not include docker exec in request
+latency.
+
+Chaos scenarios stop one node and then two nodes concurrently for bounded windows while search
+and write traffic continue. Capture warm-up, unavailable, and recovery phases. Availability
+(HTTP success/5xx/timeouts and latency) is analyzed separately from integrity (attempted,
+ingested, indexed, and searchable IDs; duplicate results). Exact command lines are documented
+in the repository README and docs/benchmarks/README.md.
+
+\section*{5. Results}
+\addcontentsline{toc}{section}{5. Results}
+Populate this section only from laboratory runs. The following generated tables and figures
+must be regenerated after raw results have been collected:
+
+\input{generated/table_node_task_matrix.tex}
+\input{generated/table_benchmark_comparison.tex}
+\input{generated/table_chaos_integrity.tex}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{generated/fig_scaling_throughput_latency.png}
+\caption{Search throughput and latency across scaling configurations.}
+\label{fig:scaling}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{generated/fig_indexing_and_freshness.png}
+\caption{Indexing throughput and index freshness.}
+\label{fig:indexing-freshness}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{generated/fig_resource_footprint.png}
+\caption{Resource footprint sampled during sustained load.}
+\label{fig:resource-footprint}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{generated/fig_chaos_timeline.png}
+\caption{Search availability, readiness, discovery, and latency through failure and recovery.}
+\label{fig:chaos-timeline}
+\end{figure}
+
+\textbf{Evidence and interpretation to complete:} cite the run\_id for every comparison, list
+Consul registration, unready, and recovery timestamps with propagation durations, and report
+one-node and two-node failure timelines. Add video timestamps that show each deployment and
+experiment. The \texttt{--mock-sample} output is pipeline validation only and must never be reported
+as measured results.
+
+\section*{6. Design choice}
+\addcontentsline{toc}{section}{6. Design choice}
+Select the recommended design only after completing the measurements above. The decision must
+cite the measured run IDs and compare search throughput and tail latency, freshness, indexing
+cost, resource footprint, availability, and integrity. Design A trades snapshot transfer and
+per-worker local storage for an isolated local query index; Design B trades distributed-map
+coordination and memory for a shared partitioned index with synchronous backups.
+
+State the tested workload boundary where the recommendation applies, the conditions (for
+example, corpus size, freshness target, memory ceiling, or node-failure tolerance) that would
+change the decision, and future work such as larger corpora, longer sustained load, network
+partition tests, and repeated confidence-interval measurements. Until actual experiment data
+is inserted, the architecture recommendation remains intentionally open.
+
+\end{document}

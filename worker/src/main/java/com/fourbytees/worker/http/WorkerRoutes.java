@@ -65,6 +65,8 @@ public class WorkerRoutes {
     private final SnapshotStore snapshotStore;
     private final HazelcastIndexDiagnostics hzDiagnostics;
     private final AtomicLong lastFreshnessMs;
+    private final String workerId;
+    private final String nodeHost;
     private final Gson gson = new Gson();
 
     public WorkerRoutes(WorkerConfig config, NodeIdentity identity, Coordination coordination, RoleManager roles,
@@ -90,6 +92,10 @@ public class WorkerRoutes {
                 .map(HazelcastIndexDiagnostics.class::cast)
                 .orElse(null);
         this.lastFreshnessMs = lastFreshnessMs != null ? lastFreshnessMs : new AtomicLong(-1L);
+        this.workerId = config.workerId.isBlank() ? identity.nodeId() : config.workerId;
+        this.nodeHost = config.nodeHost.isBlank()
+                ? (identity.address() == null || identity.address().isBlank() ? identity.hostname() : identity.address())
+                : config.nodeHost;
     }
 
     public void register(Javalin app) {
@@ -118,6 +124,7 @@ public class WorkerRoutes {
         app.get("/internal/index/status", index::status);
         app.get("/internal/index/partitions", this::indexPartitions);
         app.get("/internal/index/diagnostics", this::indexPartitions);
+        app.get("/internal/diagnostics/cluster", this::clusterDiagnostics);
         app.get("/internal/snapshot/{version}", this::downloadSnapshot);
 
         app.get("/health", this::health);
@@ -133,13 +140,15 @@ public class WorkerRoutes {
     }
 
     private long snapshotVersion() {
-        String raw = coordination.<String, String>map(SystemConstants.MAP_INDEX_META)
-                .get(SystemConstants.INDEX_SNAPSHOT_VERSION_KEY);
-        if (raw == null) return 0L;
         try {
+            String raw = coordination.<String, String>map(SystemConstants.MAP_INDEX_META)
+                    .get(SystemConstants.INDEX_SNAPSHOT_VERSION_KEY);
+            if (raw == null) return 0L;
             return Long.parseLong(raw.trim());
         } catch (NumberFormatException e) {
             return 0L;
+        } catch (RuntimeException e) {
+            return -1L;
         }
     }
 
@@ -178,6 +187,8 @@ public class WorkerRoutes {
             requestId = TaskIds.newRequestId();
         }
         MDC.put("requestId", requestId);
+        MDC.put("worker_id", workerId);
+        MDC.put("node_host", nodeHost);
         ctx.attribute(ATTR_START, System.nanoTime());
         ctx.header(HEADER_REQUEST_ID, requestId);
         ctx.header(HEADER_NODE_ID, identity.nodeId());
@@ -185,6 +196,11 @@ public class WorkerRoutes {
 
     private void afterRequest(Context ctx) {
         try {
+            ctx.header("X-Worker-Id", workerId);
+            ctx.header("X-Node-Host", nodeHost);
+            if (isSearchOrIndexOperation(ctx.path())) {
+                ctx.header("X-Served-Version", String.valueOf(safeServedVersion()));
+            }
             Long t0 = ctx.attribute(ATTR_START);
             long ms = t0 == null ? -1 : (System.nanoTime() - t0) / 1_000_000;
             String path = ctx.path();
@@ -200,6 +216,21 @@ public class WorkerRoutes {
             }
         } finally {
             MDC.remove("requestId");
+            MDC.remove("worker_id");
+            MDC.remove("node_host");
+        }
+    }
+
+    private static boolean isSearchOrIndexOperation(String path) {
+        return path.equals("/search") || path.equals("/search/filters") || path.startsWith("/books/")
+                || path.startsWith("/internal/index/");
+    }
+
+    private long safeServedVersion() {
+        try {
+            return backend.reader().servedVersion();
+        } catch (RuntimeException e) {
+            return -1L;
         }
     }
 
@@ -212,6 +243,8 @@ public class WorkerRoutes {
         body.put("service", "worker");
         body.put("status", "running");
         body.put("nodeId", identity.nodeId());
+        body.put("workerId", workerId);
+        body.put("nodeHost", nodeHost);
         json(ctx, 200, body);
     }
 
@@ -224,19 +257,51 @@ public class WorkerRoutes {
         json(ctx, 200, hzDiagnostics.snapshot());
     }
 
+    private void clusterDiagnostics(Context ctx) {
+        if (hzDiagnostics == null) {
+            json(ctx, 404, Map.of("error", "Cluster diagnostics are not supported by active index backend",
+                    "indexBackend", backend.name()));
+            return;
+        }
+        try {
+            Map<String, Object> topology = new LinkedHashMap<>(hzDiagnostics.clusterTopologySnapshot());
+            topology.put("clusterName", coordination.clusterInfo().clusterName());
+            topology.put("worker_id", workerId);
+            topology.put("node_host", nodeHost);
+            topology.put("roles", roles.activeRoles());
+            topology.put("role_status", roles.statuses());
+            topology.put("crawl_queue", queue.stats());
+            json(ctx, 200, topology);
+        } catch (RuntimeException e) {
+            json(ctx, 503, Map.of("error", "Cluster diagnostics unavailable",
+                    "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
     private void ready(Context ctx) {
         Map<String, Object> checks = new LinkedHashMap<>();
         boolean ready = true;
         List<String> reasons = new ArrayList<>();
 
-        if (roles.isActive(SystemConstants.ROLE_SEARCH)) {
-            boolean healthy = backend.reader().isHealthy();
+        boolean searchActive = roles.isActive(SystemConstants.ROLE_SEARCH);
+        checks.put("searchRoleActive", searchActive);
+        if (!searchActive) {
+            ready = false;
+            reasons.add("search role is not active");
+        } else {
+            boolean healthy;
+            try {
+                healthy = backend.reader().isHealthy();
+            } catch (RuntimeException e) {
+                healthy = false;
+                reasons.add("index backend health check failed: " + e.getMessage());
+            }
             checks.put("indexBackendHealthy", healthy);
             if (!healthy) {
                 ready = false;
                 reasons.add("index backend is not healthy");
             }
-            long served = backend.reader().servedVersion();
+            long served = safeServedVersion();
             long counter = safeIndexCounter();
             // Design A: a node is current when it holds the latest PUBLISHED SNAPSHOT (file already available);
             // the raw counter also moves with every book indexed on any index node and is shown for reference.
@@ -244,9 +309,12 @@ public class WorkerRoutes {
             checks.put("servedIndexVersion", served);
             checks.put("publishedIndexVersion", published);
             checks.put("indexCounter", counter);
-            if (config.strictReady && (served < 0 || (published >= 0 && served < published))) {
+            long lag = published >= 0 && served >= 0 ? Math.max(0L, published - served) : Long.MAX_VALUE;
+            checks.put("indexVersionTolerance", config.readyVersionTolerance);
+            if (served < 0 || (published >= 0 && lag > config.readyVersionTolerance)) {
                 ready = false;
-                reasons.add("index version " + served + " is behind published version " + published);
+                reasons.add("served index version " + served + " is behind published version " + published
+                        + " by " + lag + " (allowed tolerance " + config.readyVersionTolerance + ")");
             }
         }
         if (hzDiagnostics != null) {
@@ -268,9 +336,16 @@ public class WorkerRoutes {
             }
         }
         try {
-            checks.put("clusterSize", coordination.clusterInfo().size());
+            int clusterSize = coordination.clusterInfo().size();
+            checks.put("clusterSize", clusterSize);
+            checks.put("coordinationHealthy", clusterSize > 0);
+            if (clusterSize <= 0) {
+                ready = false;
+                reasons.add("cluster coordination has no connected members");
+            }
         } catch (RuntimeException e) {
             checks.put("clusterSize", 0);
+            checks.put("coordinationHealthy", false);
             ready = false;
             reasons.add("cluster coordination unavailable: " + e.getMessage());
         }
@@ -278,6 +353,8 @@ public class WorkerRoutes {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ready", ready);
         body.put("nodeId", identity.nodeId());
+        body.put("workerId", workerId);
+        body.put("nodeHost", nodeHost);
         body.put("roles", roles.activeRoles());
         body.put("checks", checks);
         if (!ready) body.put("reasons", reasons);
@@ -295,6 +372,8 @@ public class WorkerRoutes {
     private void whoami(Context ctx) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("nodeId", identity.nodeId());
+        body.put("workerId", workerId);
+        body.put("nodeHost", nodeHost);
         body.put("hostname", identity.hostname());
         body.put("address", identity.address());
         body.put("pid", identity.pid());
