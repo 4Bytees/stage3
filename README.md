@@ -48,6 +48,8 @@ mvn clean package
 - `devops/automation` — `corpus-server`, `seed`, `benchmark`, `chaos`, and pure-Java `report` CLI.
 - `devops/integration-test` — `e2e-smoke`, `verify-workers-roles`, `verify-discovery` CLI + Maven
   profile `-P integration-tests` (`maven-failsafe-plugin`).
+- `webapp` — React 18 + strict TypeScript + Vite + Tailwind CSS public search UI and live
+  observability console (`http://localhost:3000` in Compose; proxies strictly `/api/*` -> `gateway:80`).
 
 ## Architecture
 

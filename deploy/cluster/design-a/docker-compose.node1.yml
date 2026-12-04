@@ -66,6 +66,15 @@ services:
     ports:
       - "7000:80"
 
+  webapp:
+    build:
+      context: ../../..
+      dockerfile: webapp/Dockerfile
+    depends_on:
+      - gateway
+    ports:
+      - "3000:80"
+
 volumes:
   activemq_data:
   worker_data:
