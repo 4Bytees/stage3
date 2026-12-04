@@ -164,13 +164,18 @@ public class CrawlRole implements Role {
                 } else {
                     scope.detail("document already stored");
                 }
-                outbox.publish(task.bookId());
+                boolean published = outbox.publish(task.bookId());
+                if (!published) {
+                    scope.detail("publish_pending (broker unavailable; outbox will retry)");
+                    log.warn("Crawl stored book but publication is publish_pending worker_id={} node_host={} book_id={} task_id={}",
+                            workerId, nodeHost, task.bookId(), task.taskId());
+                }
                 if (!queue.complete(task)) {
                     scope.detail("lease lost before completion (another node took over)");
                 }
                 processed.incrementAndGet();
-                log.info("Crawl task completed worker_id={} node_host={} book_id={} task_id={}",
-                        workerId, nodeHost, task.bookId(), task.taskId());
+                log.info("Crawl task completed worker_id={} node_host={} book_id={} task_id={} published={}",
+                        workerId, nodeHost, task.bookId(), task.taskId(), published);
             } catch (BookNotFoundException e) {
                 scope.fail(e.getMessage());
                 queue.fail(task, e.getMessage(), false);

@@ -67,11 +67,13 @@ class DesignAVsDesignBEquivalenceTest {
                     // Book 77 will be re-indexed below to verify update equivalence too
                     new CorpusDoc(new BookMetadata(77, "Mutable Draft", "Draft Author", "it", 1920),
                             "obsoleteword voyage voyage"),
-                    // Edge cases: year == 0 (excluded from availableYears) and empty postings (stopwords/numbers only)
+                    // Edge cases: year == 0 (excluded from availableYears), empty postings, and Unicode + wildcard authors
                     new CorpusDoc(new BookMetadata(88, "Zero Year Tome", "Luis Camoes", "pt", 0),
                             "voyage ocean"),
                     new CorpusDoc(new BookMetadata(89, "Stopwords Only Book", "Dutch Author", "nl", 1750),
-                            "the and or 12345 999")
+                            "the and or 12345 999"),
+                    new CorpusDoc(new BookMetadata(91, "Germinal", "Émile O'Zola 100%_\\", "fr", 1885),
+                            "voyage coal strike")
             );
 
             for (CorpusDoc doc : corpus) {
@@ -115,7 +117,8 @@ class DesignAVsDesignBEquivalenceTest {
                             "nonexistenttermxyz",
                             ""
                     };
-                    String[] authors = {null, "", "   ", "verne", "JULES", "Austen", "cervantes", "Nobody"};
+                    String[] authors = {null, "", "   ", "verne", "JULES", "Austen", "cervantes",
+                            "émile", "ÉMILE", "O'Zola 100%_\\", "' OR 1=1 --", "Nobody"};
                     String[] languages = {null, "", "en", "EN", "fr", "es", "de", "pt"};
                     Integer[] years = {null, 0, 1813, 1870, 1615, 1750, 1920, 2099};
 
@@ -126,6 +129,7 @@ class DesignAVsDesignBEquivalenceTest {
                         assertSearchEquivalent(readerA, readerB, q, null, null, null, 2, 2);
                         assertSearchEquivalent(readerA, readerB, q, null, null, null, 4, 3);
                         assertSearchEquivalent(readerA, readerB, q, null, null, null, 50, 10); // offset past total
+                        assertSearchEquivalent(readerA, readerB, q, null, null, null, 0, 0);   // limit == 0 exact total
                     }
 
                     for (String author : authors) {
@@ -143,15 +147,40 @@ class DesignAVsDesignBEquivalenceTest {
                         }
                     }
 
-                    // Explicit check of tie-break order on "voyage": 5 (freq 5), then 10, 30, 50 (all freq 3), then 15, 88, 99 (freq 1)
+                    // Explicit check of tie-break order on "voyage": 5 (freq 5), then 10, 30, 50 (all freq 3), then 15, 88, 91, 99 (freq 1)
                     SearchResult voyage = readerB.search("voyage", null, null, null, 0, 20);
-                    assertEquals(List.of(5, 10, 30, 50, 15, 88, 99),
+                    assertEquals(List.of(5, 10, 30, 50, 15, 88, 91, 99),
                             voyage.books().stream().map(Book::getBook_id).toList());
                 }
             } finally {
                 readerA.close();
             }
         }
+    }
+
+    @Test
+    void hazelcastIndexConfigFromEnvFailsFastOnInvalidBackupOrMinMembers() {
+        String prevBackup = System.getProperty("HZ_INDEX_BACKUP_COUNT");
+        String prevMin = System.getProperty("HZ_INDEX_MIN_MEMBERS");
+        try {
+            System.setProperty("HZ_INDEX_BACKUP_COUNT", "0");
+            assertThrows(IllegalArgumentException.class, HazelcastIndexConfig::fromEnv);
+
+            System.setProperty("HZ_INDEX_BACKUP_COUNT", "7");
+            assertThrows(IllegalArgumentException.class, HazelcastIndexConfig::fromEnv);
+
+            System.setProperty("HZ_INDEX_BACKUP_COUNT", "1");
+            System.setProperty("HZ_INDEX_MIN_MEMBERS", "0");
+            assertThrows(IllegalArgumentException.class, HazelcastIndexConfig::fromEnv);
+        } finally {
+            restoreProp("HZ_INDEX_BACKUP_COUNT", prevBackup);
+            restoreProp("HZ_INDEX_MIN_MEMBERS", prevMin);
+        }
+    }
+
+    private static void restoreProp(String key, String value) {
+        if (value == null) System.clearProperty(key);
+        else System.setProperty(key, value);
     }
 
     private static void assertSearchEquivalent(SearchBackend a, SearchBackend b,

@@ -1,5 +1,6 @@
 package com.fourbytees.index.sqlite;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.BookMetadata;
 import com.google.gson.Gson;
 
@@ -143,7 +144,7 @@ public class SqliteStore {
              ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM books")) {
             return rs.next() ? rs.getInt(1) : 0;
         } catch (SQLException e) {
-            return 0;
+            throw new StorageException("Failed to count indexed books in SQLite at " + dbFilePath, e);
         }
     }
 

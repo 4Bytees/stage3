@@ -112,6 +112,11 @@ class WorkerReadinessHttpTest {
         }
 
         @Override
+        public javax.jms.Connection openDedicatedConnection() throws javax.jms.JMSException {
+            throw new javax.jms.JMSException("No broker used in readiness test");
+        }
+
+        @Override
         public Sender sender() {
             return (queue, payload, persistent) -> {};
         }

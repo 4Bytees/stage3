@@ -1,11 +1,13 @@
 package com.fourbytees.index.sqlite;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.Book;
 import com.fourbytees.common.model.SearchResult;
 import com.fourbytees.common.parser.BodyTokenizer;
 import com.fourbytees.common.spi.SearchBackend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.sqlite.Function;
 import org.sqlite.SQLiteConfig;
 
 import java.sql.Connection;
@@ -18,6 +20,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -40,7 +43,7 @@ public class SqliteSearchBackend implements SearchBackend {
             FROM postings p
             JOIN books b ON p.book_id = b.book_id
             WHERE p.term = ?
-              AND (? IS NULL OR LOWER(b.author) LIKE ? ESCAPE '\\')
+              AND (? IS NULL OR UNICODE_CONTAINS(b.author, ?) = 1)
               AND (? IS NULL OR LOWER(b.language) = ?)
               AND (? IS NULL OR b.year = ?)
             ORDER BY p.freq DESC, b.book_id ASC
@@ -52,7 +55,7 @@ public class SqliteSearchBackend implements SearchBackend {
             FROM postings p
             JOIN books b ON p.book_id = b.book_id
             WHERE p.term = ?
-              AND (? IS NULL OR LOWER(b.author) LIKE ? ESCAPE '\\')
+              AND (? IS NULL OR UNICODE_CONTAINS(b.author, ?) = 1)
               AND (? IS NULL OR LOWER(b.language) = ?)
               AND (? IS NULL OR b.year = ?)
             """;
@@ -84,7 +87,7 @@ public class SqliteSearchBackend implements SearchBackend {
             int n = created.incrementAndGet();
             if (n <= poolSize) {
                 try {
-                    return DriverManager.getConnection(jdbcUrl, props);
+                    return openConnection();
                 } catch (SQLException | RuntimeException e) {
                     created.decrementAndGet();
                     throw e;
@@ -122,13 +125,46 @@ public class SqliteSearchBackend implements SearchBackend {
         T run(Connection conn) throws SQLException;
     }
 
-    private <T> T withConnection(Work<T> work) throws SQLException {
-        Connection conn = borrow();
+    private Connection openConnection() throws SQLException {
+        Connection conn = DriverManager.getConnection(jdbcUrl, props);
+        try {
+            Function.create(conn, "UNICODE_CONTAINS", new Function() {
+                @Override
+                protected void xFunc() throws SQLException {
+                    if (args() != 2) {
+                        result(0);
+                        return;
+                    }
+                    String haystack = value_text(0);
+                    String needle = value_text(1);
+                    if (haystack == null || needle == null) {
+                        result(0);
+                        return;
+                    }
+                    result(haystack.toLowerCase(Locale.ROOT).contains(needle) ? 1 : 0);
+                }
+            });
+            return conn;
+        } catch (SQLException | RuntimeException e) {
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+                // closing partially initialized connection
+            }
+            throw e;
+        }
+    }
+
+    private <T> T withConnection(Work<T> work) {
+        Connection conn = null;
         boolean healthy = false;
         try {
+            conn = borrow();
             T out = work.run(conn);
             healthy = true;
             return out;
+        } catch (SQLException e) {
+            throw new StorageException("SQLite query failed against " + jdbcUrl, e);
         } finally {
             giveBack(conn, healthy);
         }
@@ -161,22 +197,25 @@ public class SqliteSearchBackend implements SearchBackend {
 
     @Override
     public SearchResult search(String rawQuery, String authorFilter, String languageFilter, Integer yearFilter,
-                               int offset, int limit) throws SQLException {
+                               int offset, int limit) {
         Optional<String> term = BodyTokenizer.normalizeQueryTerm(rawQuery);
         if (term.isEmpty()) {
             return new SearchResult(Collections.emptyList(), 0);
         }
-        String authorPattern = authorFilter != null && !authorFilter.isBlank()
-                ? "%" + escapeLikeLiteral(authorFilter.trim().toLowerCase()) + "%" : null;
-        String lang = languageFilter != null && !languageFilter.isBlank() ? languageFilter.trim().toLowerCase() : null;
+        String authorNeedle = authorFilter != null && !authorFilter.isBlank()
+                ? authorFilter.trim().toLowerCase(Locale.ROOT) : null;
+        String lang = languageFilter != null && !languageFilter.isBlank()
+                ? languageFilter.trim().toLowerCase(Locale.ROOT) : null;
+        int safeOffset = Math.max(0, offset);
+        int safeLimit = limit < 0 ? -1 : limit;
 
         return withConnection(conn -> {
             List<Book> books = new ArrayList<>();
             int total = 0;
             try (PreparedStatement ps = conn.prepareStatement(SEARCH_SQL)) {
-                bindFilters(ps, term.get(), authorPattern, lang, yearFilter);
-                ps.setInt(8, limit);
-                ps.setInt(9, offset);
+                bindFilters(ps, term.get(), authorNeedle, lang, yearFilter);
+                ps.setInt(8, safeLimit);
+                ps.setInt(9, safeOffset);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         if (total == 0) total = rs.getInt("total_matches");
@@ -184,10 +223,10 @@ public class SqliteSearchBackend implements SearchBackend {
                     }
                 }
             }
-            if (books.isEmpty() && offset > 0) {
-                // The page is past the end; still report how many matches exist.
+            if (books.isEmpty() && (safeOffset > 0 || safeLimit == 0)) {
+                // Empty page (past the end or limit == 0): still report exact global match count.
                 try (PreparedStatement ps = conn.prepareStatement(COUNT_SQL)) {
-                    bindFilters(ps, term.get(), authorPattern, lang, yearFilter);
+                    bindFilters(ps, term.get(), authorNeedle, lang, yearFilter);
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) total = rs.getInt(1);
                     }
@@ -197,11 +236,11 @@ public class SqliteSearchBackend implements SearchBackend {
         });
     }
 
-    private static void bindFilters(PreparedStatement ps, String term, String authorPattern, String lang,
+    private static void bindFilters(PreparedStatement ps, String term, String authorNeedle, String lang,
                                     Integer year) throws SQLException {
         ps.setString(1, term);
-        ps.setString(2, authorPattern);
-        ps.setString(3, authorPattern);
+        ps.setString(2, authorNeedle);
+        ps.setString(3, authorNeedle);
         ps.setString(4, lang);
         ps.setString(5, lang);
         if (year != null) {
@@ -213,10 +252,6 @@ public class SqliteSearchBackend implements SearchBackend {
         }
     }
 
-    private static String escapeLikeLiteral(String value) {
-        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
-    }
-
     private static Book readBook(ResultSet rs) throws SQLException {
         Integer year = rs.getObject("year") != null ? rs.getInt("year") : null;
         return new Book(rs.getInt("book_id"), rs.getString("title"), rs.getString("author"),
@@ -224,7 +259,7 @@ public class SqliteSearchBackend implements SearchBackend {
     }
 
     @Override
-    public Optional<Book> getBookById(int bookId) throws SQLException {
+    public Optional<Book> getBookById(int bookId) {
         return withConnection(conn -> {
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT book_id, title, author, language, year FROM books WHERE book_id = ?")) {
@@ -237,7 +272,7 @@ public class SqliteSearchBackend implements SearchBackend {
     }
 
     @Override
-    public List<String> availableLanguages() throws SQLException {
+    public List<String> availableLanguages() {
         return withConnection(conn -> {
             List<String> out = new ArrayList<>();
             try (Statement st = conn.createStatement();
@@ -250,7 +285,7 @@ public class SqliteSearchBackend implements SearchBackend {
     }
 
     @Override
-    public List<Integer> availableYears() throws SQLException {
+    public List<Integer> availableYears() {
         return withConnection(conn -> {
             List<Integer> out = new ArrayList<>();
             try (Statement st = conn.createStatement();
@@ -270,7 +305,7 @@ public class SqliteSearchBackend implements SearchBackend {
                     return rs.next();
                 }
             });
-        } catch (SQLException | RuntimeException e) {
+        } catch (RuntimeException e) {
             log.warn("SQLite health check failed: {}", e.getMessage());
             return false;
         }

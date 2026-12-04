@@ -1,5 +1,6 @@
 package com.fourbytees.index.hazelcast;
 
+import com.fourbytees.common.error.StorageException;
 import com.hazelcast.config.InvalidConfigurationException;
 import com.hazelcast.config.MapConfig;
 import com.hazelcast.core.HazelcastInstance;
@@ -136,61 +137,79 @@ public final class HazelcastIndexStore {
         return hazelcast.getMap(config.mapPrefix() + "-g" + generation + "-years");
     }
 
-    public int booksCount() {
+    private void requireRunning() {
         if (!hazelcast.getLifecycleService().isRunning()) {
-            return 0;
+            throw new StorageException("Hazelcast index store is not running");
         }
-        return booksMap(activeGeneration()).size();
+    }
+
+    public int booksCount() {
+        requireRunning();
+        try {
+            return booksMap(activeGeneration()).size();
+        } catch (RuntimeException e) {
+            throw new StorageException("Failed to read indexed books count from Hazelcast", e);
+        }
     }
 
     public int termsCount() {
-        if (!hazelcast.getLifecycleService().isRunning()) {
-            return 0;
+        requireRunning();
+        try {
+            return postingsMap(activeGeneration()).size();
+        } catch (RuntimeException e) {
+            throw new StorageException("Failed to read indexed terms count from Hazelcast", e);
         }
-        return postingsMap(activeGeneration()).size();
     }
 
     public long localOwnedMemoryBytes() {
-        if (!hazelcast.getLifecycleService().isRunning()) {
-            return 0L;
+        requireRunning();
+        try {
+            long gen = activeGeneration();
+            return postingsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
+                    + booksMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
+                    + bookTermsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
+                    + languagesMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
+                    + yearsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost();
+        } catch (RuntimeException e) {
+            throw new StorageException("Failed to read local owned memory stats from Hazelcast", e);
         }
-        long gen = activeGeneration();
-        return postingsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
-                + booksMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
-                + bookTermsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
-                + languagesMap(gen).getLocalMapStats().getOwnedEntryMemoryCost()
-                + yearsMap(gen).getLocalMapStats().getOwnedEntryMemoryCost();
     }
 
     public long localBackupMemoryBytes() {
-        if (!hazelcast.getLifecycleService().isRunning()) {
-            return 0L;
+        requireRunning();
+        try {
+            long gen = activeGeneration();
+            return postingsMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
+                    + booksMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
+                    + bookTermsMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
+                    + languagesMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
+                    + yearsMap(gen).getLocalMapStats().getBackupEntryMemoryCost();
+        } catch (RuntimeException e) {
+            throw new StorageException("Failed to read local backup memory stats from Hazelcast", e);
         }
-        long gen = activeGeneration();
-        return postingsMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
-                + booksMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
-                + bookTermsMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
-                + languagesMap(gen).getLocalMapStats().getBackupEntryMemoryCost()
-                + yearsMap(gen).getLocalMapStats().getBackupEntryMemoryCost();
     }
 
     public double sizeMb() {
-        if (!hazelcast.getLifecycleService().isRunning()) {
-            return 0.0;
-        }
-        long localOwned = localOwnedMemoryBytes();
-        Set<Partition> partitions = hazelcast.getPartitionService().getPartitions();
-        int totalPartitions = partitions.size();
-        int localPartitions = 0;
-        for (Partition p : partitions) {
-            if (p.getOwner() != null && p.getOwner().localMember()) {
-                localPartitions++;
+        requireRunning();
+        try {
+            long localOwned = localOwnedMemoryBytes();
+            Set<Partition> partitions = hazelcast.getPartitionService().getPartitions();
+            int totalPartitions = partitions.size();
+            int localPartitions = 0;
+            for (Partition p : partitions) {
+                if (p.getOwner() != null && p.getOwner().localMember()) {
+                    localPartitions++;
+                }
             }
+            if (localOwned > 0 && localPartitions > 0 && totalPartitions > 0) {
+                double clusterPrimaryBytes = localOwned * ((double) totalPartitions / localPartitions);
+                return clusterPrimaryBytes / (1024.0 * 1024.0);
+            }
+            return localOwned / (1024.0 * 1024.0);
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Failed to estimate Hazelcast index size", e);
         }
-        if (localOwned > 0 && localPartitions > 0 && totalPartitions > 0) {
-            double clusterPrimaryBytes = localOwned * ((double) totalPartitions / localPartitions);
-            return clusterPrimaryBytes / (1024.0 * 1024.0);
-        }
-        return localOwned / (1024.0 * 1024.0);
     }
 }

@@ -1,5 +1,6 @@
 package com.fourbytees.index.sqlite;
 
+import com.fourbytees.common.error.StorageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,7 +39,7 @@ public final class SnapshotStore {
         try {
             Files.createDirectories(dir);
         } catch (IOException e) {
-            throw new IllegalStateException("Cannot create snapshot dir " + dir, e);
+            throw new StorageException("Cannot create snapshot dir " + dir, e);
         }
     }
 
@@ -46,16 +47,25 @@ public final class SnapshotStore {
         return dir;
     }
 
+    private static void requireNonNegativeVersion(long version) {
+        if (version < 0) {
+            throw new IllegalArgumentException("Snapshot version must be >= 0, got: " + version);
+        }
+    }
+
     private Path fileFor(long version) {
+        requireNonNegativeVersion(version);
         return dir.resolve("metadata_v" + version + ".db");
     }
 
     private Path hashFileFor(long version) {
+        requireNonNegativeVersion(version);
         return dir.resolve("metadata_v" + version + ".db.sha256");
     }
 
     /** Builds metadata_v{version}.db from {@code sourceDbPath} and returns its final path. */
     public Path publishSnapshot(long version, String sourceDbPath) {
+        requireNonNegativeVersion(version);
         Path tmp = dir.resolve("metadata_v" + version + ".db.building");
         try {
             Files.deleteIfExists(tmp);
@@ -80,28 +90,45 @@ public final class SnapshotStore {
             } catch (IOException ignored) {
                 // best effort
             }
-            throw new IllegalStateException("Could not publish snapshot v" + version + ": " + e.getMessage(), e);
+            throw new StorageException("Could not publish snapshot v" + version + ": " + e.getMessage(), e);
         }
     }
 
     public Optional<Path> findSnapshot(long version) {
+        if (version < 0) {
+            return Optional.empty();
+        }
         Path p = fileFor(version);
         return Files.isRegularFile(p) ? Optional.of(p) : Optional.empty();
     }
 
     public long size(long version) {
-        try {
-            return Files.size(fileFor(version));
-        } catch (IOException e) {
+        Path p = fileFor(version);
+        if (!Files.exists(p)) {
             return -1L;
+        }
+        if (!Files.isRegularFile(p)) {
+            throw new StorageException("Snapshot path for v" + version + " is not a regular file: " + p);
+        }
+        try {
+            return Files.size(p);
+        } catch (IOException e) {
+            throw new StorageException("Failed to read snapshot size for v" + version, e);
         }
     }
 
     public Optional<String> sha256Of(long version) {
-        try {
-            return Optional.of(Files.readString(hashFileFor(version), StandardCharsets.UTF_8).trim());
-        } catch (IOException e) {
+        Path p = hashFileFor(version);
+        if (!Files.exists(p)) {
             return Optional.empty();
+        }
+        if (!Files.isRegularFile(p)) {
+            throw new StorageException("Snapshot checksum path for v" + version + " is not a regular file: " + p);
+        }
+        try {
+            return Optional.of(Files.readString(p, StandardCharsets.UTF_8).trim());
+        } catch (IOException e) {
+            throw new StorageException("Failed to read snapshot checksum for v" + version, e);
         }
     }
 

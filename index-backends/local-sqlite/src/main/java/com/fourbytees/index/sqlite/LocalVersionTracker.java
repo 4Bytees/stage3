@@ -1,5 +1,6 @@
 package com.fourbytees.index.sqlite;
 
+import com.fourbytees.common.error.StorageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,8 +40,8 @@ public final class LocalVersionTracker {
             this.version = Math.max(0L, Long.parseLong(parts[0].trim()));
             this.appliedAtEpochMs = parts.length > 1 ? Long.parseLong(parts[1].trim()) : 0L;
         } catch (IOException | NumberFormatException e) {
-            log.warn("Could not read local version file {}: {}", versionFile, e.getMessage());
-            this.version = 0L;
+            log.error("Failed to read local version file {}: {}", versionFile, e.getMessage());
+            throw new StorageException("Failed to read local index version file " + versionFile, e);
         }
     }
 
@@ -78,7 +79,7 @@ public final class LocalVersionTracker {
             this.version = newVersion;
             this.appliedAtEpochMs = nowMs;
         } catch (IOException e) {
-            throw new IllegalStateException("Failed to persist local index version " + newVersion, e);
+            throw new StorageException("Failed to persist local index version " + newVersion, e);
         }
     }
 }

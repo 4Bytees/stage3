@@ -6,6 +6,7 @@ import com.fourbytees.indexing.config.IndexingConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.jms.Connection;
 import javax.jms.Destination;
 import javax.jms.JMSException;
 import javax.jms.Message;
@@ -40,13 +41,11 @@ public class BookDownloadedConsumer implements Runnable {
             try {
                 consumeUntilStopped();
             } catch (JMSException e) {
-                log.warn("JMS consumer lost its connection ({}); reconnecting.", e.toString());
-                jms.reset();
+                log.warn("JMS consumer lost its connection ({}); reconnecting in {} ms.", e.toString(), reconnectDelayMs);
                 sleep(reconnectDelayMs);
                 reconnectDelayMs = nextReconnectDelay(reconnectDelayMs);
             } catch (RuntimeException e) {
-                log.warn("JMS consumer error: {}", e.toString());
-                jms.reset();
+                log.warn("JMS consumer error ({}); reconnecting in {} ms.", e.toString(), reconnectDelayMs);
                 sleep(reconnectDelayMs);
                 reconnectDelayMs = nextReconnectDelay(reconnectDelayMs);
             }
@@ -62,8 +61,10 @@ public class BookDownloadedConsumer implements Runnable {
     }
 
     private void consumeUntilStopped() throws JMSException {
-        Session session = jms.connection().createSession(false, Session.CLIENT_ACKNOWLEDGE);
+        Connection connection = jms.openDedicatedConnection();
+        Session session = null;
         try {
+            session = connection.createSession(false, Session.CLIENT_ACKNOWLEDGE);
             Destination queue = session.createQueue(SystemConstants.QUEUE_BOOKS_DOWNLOADED);
             try (MessageConsumer consumer = session.createConsumer(queue)) {
                 log.info("JMS consumer listening on {}", SystemConstants.QUEUE_BOOKS_DOWNLOADED);
@@ -80,11 +81,14 @@ public class BookDownloadedConsumer implements Runnable {
                 }
             }
         } finally {
-            try {
-                session.close();
-            } catch (JMSException ignored) {
-                // closing a broken session
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (JMSException ignored) {
+                    // closing a broken session
+                }
             }
+            JmsSupplier.closeQuietly(connection);
         }
     }
 

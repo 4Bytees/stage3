@@ -19,6 +19,7 @@ services:
       dockerfile: worker/Dockerfile
     depends_on:
       - activemq
+      - consul
     environment:
       NODE_ID: ${NODE_ID:?Set NODE_ID in the node1 env file}
       WORKER_ID: ${WORKER_ID:?Set WORKER_ID in the node1 env file}
@@ -26,6 +27,8 @@ services:
       PORT: ${PORT:-7080}
       ROLES: ${ROLES:-crawl,index}
       ACTIVEMQ_URL: ${ACTIVEMQ_URL:?Set ACTIVEMQ_URL to node1}
+      JMS_SEND_TIMEOUT_MS: ${JMS_SEND_TIMEOUT_MS:-5000}
+      JMS_CLOSE_TIMEOUT_MS: ${JMS_CLOSE_TIMEOUT_MS:-3000}
       CONSUL_ENABLED: "true"
       CONSUL_HOST: ${CONSUL_HOST:?Set CONSUL_HOST to node1}
       CONSUL_PORT: ${CONSUL_PORT:-8500}
@@ -36,8 +39,10 @@ services:
       HZ_PORT: ${HZ_PORT:-5701}
       HZ_PUBLIC_ADDRESS: ${HZ_PUBLIC_ADDRESS:?Set this member's physical IP and Hazelcast port}
       HZ_BACKUP_COUNT: ${HZ_BACKUP_COUNT:-1}
-      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-3}
+      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-0}
       HZ_INDEX_BACKUP_COUNT: ${HZ_INDEX_BACKUP_COUNT:-1}
+      HZ_INDEX_MIN_MEMBERS: ${HZ_INDEX_MIN_MEMBERS:-1}
+      READY_VERSION_TOLERANCE: ${READY_VERSION_TOLERANCE:-0}
       DOCUMENT_STORE: hazelcast
       INDEX_BACKEND: hazelcast
       GUTENBERG_URL_TEMPLATE: ${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}
@@ -52,7 +57,7 @@ services:
     depends_on:
       - consul
     environment:
-      CONSUL_ADDR: "consul:8500"
+      CONSUL_HTTP_ADDR: "consul:8500"
     ports:
       - "7000:80"
 

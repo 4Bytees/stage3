@@ -43,6 +43,11 @@ class HazelcastWorkerHttpTest {
         }
 
         @Override
+        public javax.jms.Connection openDedicatedConnection() throws javax.jms.JMSException {
+            throw new javax.jms.JMSException("No broker required for HTTP integration test");
+        }
+
+        @Override
         public boolean isAvailable() {
             return true;
         }
@@ -246,13 +251,17 @@ class HazelcastWorkerHttpTest {
             HttpResponse<String> failedSearchResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort2 + "/search?q=whale")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
-            assertEquals(500, failedSearchResp.statusCode(), failedSearchResp.body());
+            assertEquals(503, failedSearchResp.statusCode(), failedSearchResp.body());
+            assertTrue(failedSearchResp.body().contains("Service Unavailable"));
+            assertFalse(failedSearchResp.body().contains("HazelcastInstanceNotActiveException"));
 
             hz1.shutdown();
             HttpResponse<String> failedUpdateResp = client.send(HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + httpPort1 + "/internal/index/update/2701"))
                     .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(500, failedUpdateResp.statusCode(), failedUpdateResp.body());
+            assertEquals(503, failedUpdateResp.statusCode(), failedUpdateResp.body());
+            assertTrue(failedUpdateResp.body().contains("Service Unavailable"));
+            assertFalse(failedUpdateResp.body().contains("HazelcastInstanceNotActiveException"));
         } finally {
             if (app2 != null) app2.stop();
             if (app1 != null) app1.stop();

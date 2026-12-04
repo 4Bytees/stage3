@@ -1,5 +1,6 @@
 package com.fourbytees.index.hazelcast;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.BookMetadata;
 import com.fourbytees.common.spi.IndexWriter;
 import com.fourbytees.common.spi.RebuildSession;
@@ -65,7 +66,14 @@ public final class HazelcastIndexWriter implements IndexWriter {
      * detailed partition/member execution provenance.
      */
     public BookMutationSummary upsertBook(BookMetadata meta, Map<String, List<Integer>> postings) throws Exception {
-        return writeBookToGeneration(store.activeGeneration(), meta, postings, true);
+        Objects.requireNonNull(meta, "BookMetadata must not be null");
+        try {
+            return writeBookToGeneration(store.activeGeneration(), meta, postings, true);
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast index upsert failed for book " + meta.bookId(), e);
+        }
     }
 
     /**

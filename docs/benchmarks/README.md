@@ -1,76 +1,129 @@
-# Cluster verification and benchmark tools
+# Cluster verification, monitoring, and benchmark tools (Java 17)
 
-The verification and benchmark scripts use Python's standard library. Report generation also
-requires Matplotlib 3.7 or newer. Raw results are written under
-`docs/benchmarks/runs/<run_id>/`; these run directories are ignored by Git.
+All verification, monitoring, benchmarking, chaos, and report-generation workflows are implemented
+in Java 17 under three Maven modules built by `mvn clean package`:
 
-## Worker attribution and role change
+- `devops/monitor/target/devops-monitor.jar`
+- `devops/automation/target/devops-automation.jar`
+- `devops/integration-test/target/devops-integration-test.jar`
 
-Create a JSON input using operation-specific lists:
+All raw artifacts are written under the canonical git-ignored directory **`results/runs/<run_id>/`**.
+Every subcommand across all three JARs accepts `--help` (or `-h`) to display its options. Multi-line
+examples below use POSIX `\`; on Windows PowerShell run each command on a single line (or use `` ` ``).
 
-```json
-{
-  "ingest": [{"base_url": "http://192.168.1.101:7080", "worker_id": "worker-node1-a", "book_id": 41}],
-  "index": [{"base_url": "http://192.168.1.102:7081", "worker_id": "worker-node2-a", "book_id": 41}],
-  "search": [{"base_url": "http://192.168.1.103:7082", "worker_id": "worker-node3-a", "query": "commonterm"}],
-  "role_worker": {"base_url": "http://192.168.1.103:7082"}
-}
-```
+## 1. Worker attribution and live role change
 
-Run `python scripts/verify_workers_and_roles.py --workers-json workers.json`. Ingestion uses
-the current worker API route `POST /ingest/{id}`; indexing uses
-`POST /internal/index/update/{id}`. The script captures tracing headers and request/task IDs,
-temporarily changes the selected worker's roles without restarting it, then restores its prior roles.
-It writes JSON, CSV, and Markdown matrix outputs.
-
-## Discovery lifecycle
-
-Run `python scripts/verify_discovery_lifecycle.py --consul-url http://192.168.1.101:8500
---gateway-url http://192.168.1.101:7000 --duration-seconds 120` while starting a worker,
-making a worker unready, and restoring it. The script samples the Consul health API and gateway
-worker identity with UTC timestamps. `--toggle-worker <worker-url>` optionally removes and
-restores the search role during the capture; it does not stop a container. Its event CSV reports
-the requested and observed timestamps and measured Consul/gateway propagation durations.
-
-## Deterministic corpus and benchmarks
-
-Start a fixture server on a host reachable by crawler workers:
+Edit `docs/benchmarks/workers.example.json` (or your lab copy) and run:
 
 ```text
-python scripts/serve_benchmark_corpus.py --bind 0.0.0.0 --port 8090
+java -jar devops/integration-test/target/devops-integration-test.jar verify-workers-roles \
+  --workers-json docs/benchmarks/workers.example.json
 ```
 
-Configure each crawler's `GUTENBERG_URL_TEMPLATE` as
-`http://<fixture-host>:8090/%d`. The fixture includes a shared `commonterm` and a deterministic
-book-specific `idtermx...` term. Each document has ten distinct body terms; pass
-`--postings-per-book 10` when using this fixture.
+Captures `X-Worker-Id`, `X-Node-Host`, `X-Served-Version`, `X-Request-Id`, and `task_id` across
+ingest, index, and search operations, applies a live in-place role reassignment, restores the
+original roles, and writes `worker-matrix.{json,csv,md}` under `results/runs/<run_id>/`.
 
-Run `python scripts/run_benchmarks.py --design design-a --scaling-configuration baseline-2n
---ingest-url http://node1:7080 --index-url http://node2:7081
---gateway-url http://node1:7000`. Repeat for `design-b` and each scaling configuration
-(`baseline-2n`, `3n`, `4n`, and `process-scaling`) to produce explicitly labelled runs. Defaults cover cumulative
-corpus sizes 10, 25, 50, and 100 and 15-second sustained search windows at concurrency 1, 8,
-and 16. After each baseline size it adds a fixed batch of ten documents by default to measure
-incremental indexing as the experiment's index grows; override this with `--incremental-batch-size`.
-The script separately measures ingestion-to-durable confirmation, explicit indexing,
-per-book index freshness through Nginx, search latency percentiles/error rate, and (when
-`--containers` is supplied) concurrent Docker CPU, working-set, network, and block I/O samples.
-Docker stats use the configured local Docker context and do not use `docker exec`.
-
-## Controlled chaos experiment
-
-The experiment requires explicit `--confirm-disruption` and one or two comma-separated Docker
-container names. It runs search plus ingestion/indexing traffic, stops only those named
-containers for the bounded failure window, and attempts to restart them in a `finally` block:
+## 2. Discovery and readiness lifecycle
 
 ```text
-python scripts/run_chaos_experiment.py --gateway-url http://node1:7000 \
-  --ingest-url http://node1:7080 --index-url http://node2:7081 \
-  --containers stage3-worker-1 --confirm-disruption
+java -jar devops/integration-test/target/devops-integration-test.jar verify-discovery \
+  --consul-url http://192.168.1.101:8500 \
+  --gateway-url http://192.168.1.101:7000 \
+  --duration-seconds 120 \
+  --toggle-worker http://192.168.1.103:7082
 ```
 
-Use the correct container names and Docker context for the target lab. The script writes
-availability/latency by phase separately from the ingested/indexed ID reconciliation and
-post-recovery search checks. `--ready-urls` samples worker readiness during the experiment;
-`--max-ingest-books` and `--max-index-updates` bound write load. It is an operator-invoked
-experiment; it does not run automatically.
+Samples Consul passing `search-worker` instances and Nginx gateway responses with UTC timestamps,
+computing exact Consul deregistration/reregistration and Nginx propagation durations (ms) in
+`discovery-lifecycle.{json,csv,md}`.
+
+## 3. Live task matrix, cluster watch, and resource sampling
+
+```text
+java -jar devops/monitor/target/devops-monitor.jar task-matrix --worker-url http://192.168.1.101:7080
+java -jar devops/monitor/target/devops-monitor.jar cluster-watch --workers http://192.168.1.101:7080,http://192.168.1.102:7081
+java -jar devops/monitor/target/devops-monitor.jar resource-sampler --containers stage3-worker-1,stage3-consul,stage3-gateway,stage3-activemq --duration-seconds 30
+```
+
+## 4. Deterministic realistic corpus and comparative benchmarks
+
+Start the Java deterministic corpus server on a host reachable by crawler workers:
+
+```text
+java -jar devops/automation/target/devops-automation.jar corpus-server \
+  --bind 0.0.0.0 --port 8090 --words-per-book 400 --vocab-size 2000 --seed 42
+```
+
+Configure each crawler's `GUTENBERG_URL_TEMPLATE` as `http://<fixture-host>:8090/%d`. Each
+generated book uses a deterministic Gutenberg header, realistic Zipf-skewed vocabulary, shared
+`commonterm`, and unique ground-truth `idtermx<base26>`. Real postings counts are computed directly
+via `BodyTokenizer`.
+
+Run paired benchmarks for both `design-a` and `design-b` across `baseline-2n`, `3n`, `4n`, and
+`process-scaling`:
+
+```text
+java -jar devops/automation/target/devops-automation.jar benchmark \
+  --design design-a \
+  --scaling-configuration baseline-2n \
+  --ingest-url http://192.168.1.101:7080 \
+  --index-url http://192.168.1.102:7081 \
+  --gateway-url http://192.168.1.101:7000 \
+  --batch-sizes 25,100,250,500 \
+  --incremental-batch-size 20 \
+  --concurrency 1,8,16 \
+  --warmup-seconds 10 \
+  --duration-seconds 60 \
+  --repetitions 3 \
+  --containers stage3-worker-1,stage3-consul,stage3-gateway,stage3-activemq
+```
+
+Optional multi-host container telemetry can be added via
+`--remote-docker-urls http://192.168.1.102:2375,http://192.168.1.103:2375`.
+
+What is measured and recorded in `results/runs/<run_id>/`:
+- `benchmark.json` — environment metadata (OS, CPU cores, RAM, Java version, Git commit), exact
+  parameters, search-equivalence check, all series, and aggregated 95 % confidence intervals.
+- `ingestion-indexing.csv` — cumulative tier throughput with real postings and real `index_size_MB`.
+- `incremental-indexing.csv` — fixed-batch incremental update cost as index size grows.
+- `freshness.csv` — clean per-document freshness from commit/update to first `/search` visibility.
+- `search-summary.csv`, `search-aggregated.csv`, `search-load.csv` — sustained windows, concurrent
+  warm-up stats, per-repetition percentiles, and multi-repetition mean ± stddev / 95 % CI.
+- `resources.csv` — concurrent CPU, memory, network, and block I/O tagged by phase across all steps.
+
+## 5. Controlled parallel chaos experiment (1, 2, or 3 simultaneous nodes)
+
+Requires explicit `--confirm-disruption` and 1, 2, or 3 exact Docker container names:
+
+```text
+java -jar devops/automation/target/devops-automation.jar chaos \
+  --design design-b \
+  --scaling-configuration 4n \
+  --gateway-url http://192.168.1.101:7000 \
+  --ingest-url http://192.168.1.101:7080 \
+  --index-url http://192.168.1.102:7081 \
+  --containers stage3-worker-2,stage3-worker-3 \
+  --declared-tolerance-nodes 1 \
+  --ready-urls http://192.168.1.103:7082,http://192.168.1.104:7083 \
+  --warmup-seconds 10 --failure-seconds 20 --recovery-seconds 25 \
+  --confirm-disruption
+```
+
+Stopping more containers than `--declared-tolerance-nodes` (default `1`) automatically marks the
+run as a **limit test** (`limit_test: true` in `chaos.json` and `(limit test)` in
+`table_chaos_integrity.tex`). Containers are stopped and restarted in parallel (`CompletableFuture`),
+cluster diagnostics are snapshotted before/during/after (`chaos-cluster-diagnostics.json`), resource
+telemetry runs concurrently, and `chaos-availability.csv` is recorded independently from
+`chaos-integrity.csv` (which distinguishes `confirmed_lost`, `in_flight_or_pending`, and
+`duplicate_result_ids`).
+
+## 6. Pure-Java report figures and LaTeX tables
+
+```text
+java -jar devops/automation/target/devops-automation.jar report --strict-pairing
+```
+
+Validates paired Design A vs Design B parameters and writes 5 PNG charts (300 DPI, via XChart) and
+4 LaTeX tables into `report/generated/`. Pass `--mock-sample` only for offline pipeline smoke
+checks (never include mock output in the submitted laboratory results).

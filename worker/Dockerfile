@@ -12,6 +12,6 @@ COPY --from=build --chown=appuser:appgroup /app/worker/target/worker.jar app.jar
 USER appuser
 # 7000 = HTTP API, 5701 = Hazelcast member port
 EXPOSE 7000 5701
-ENV JAVA_OPTS="-Dfile.encoding=UTF-8" JVM_MAX_HEAP="512m" \
+ENV JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Xmx512m" \
     SQLITE_DB_PATH="/data/index.db" DATALAKE_PATH="/data/datalake"
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -Xmx$JVM_MAX_HEAP -jar app.jar"]
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]

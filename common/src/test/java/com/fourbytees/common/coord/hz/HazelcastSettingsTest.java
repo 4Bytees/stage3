@@ -28,7 +28,17 @@ class HazelcastSettingsTest {
 
     @Test
     void rejectsInvalidCpClusterSizes() {
+        assertThrows(IllegalArgumentException.class, () -> settings(-1));
         assertThrows(IllegalArgumentException.class, () -> settings(1));
         assertThrows(IllegalArgumentException.class, () -> settings(2));
+        assertThrows(IllegalArgumentException.class, () -> settings(4));
+        assertThrows(IllegalArgumentException.class, () -> settings(6));
+    }
+
+    @Test
+    void acceptsHigherOddCpClusterSizes() {
+        var config = HazelcastNode.buildConfig(settings(5));
+        assertEquals(5, config.getCPSubsystemConfig().getCPMemberCount());
+        assertEquals(5, config.getCPSubsystemConfig().getGroupSize());
     }
 }

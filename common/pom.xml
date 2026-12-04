@@ -5,8 +5,7 @@
     <parent><groupId>com.fourbytees</groupId><artifactId>stage_3</artifactId><version>1.0.0</version></parent>
     <artifactId>common</artifactId>
     <dependencies>
-        <dependency><groupId>com.google.code.gson</groupId><artifactId>gson</artifactId></dependency>
-        <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId></dependency>
         <dependency><groupId>com.hazelcast</groupId><artifactId>hazelcast</artifactId></dependency>
         <dependency><groupId>org.apache.activemq</groupId><artifactId>activemq-client</artifactId></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>

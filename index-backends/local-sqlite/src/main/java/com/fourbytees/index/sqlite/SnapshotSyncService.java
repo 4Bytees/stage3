@@ -1,9 +1,9 @@
 package com.fourbytees.index.sqlite;
 
+import com.fourbytees.common.http.DeadlineHttpClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -22,6 +22,7 @@ import java.util.function.LongFunction;
  */
 public final class SnapshotSyncService {
     private static final Logger log = LoggerFactory.getLogger(SnapshotSyncService.class);
+    static final Duration DEFAULT_DOWNLOAD_TIMEOUT = Duration.ofSeconds(120);
 
     /** What the publisher announces for one version. sha256 and sizeBytes may be null/-1 when unknown. */
     public record Announcement(String url, String sha256, long sizeBytes) {}
@@ -31,17 +32,27 @@ public final class SnapshotSyncService {
     private final String snapshotUrlTemplate;
     private volatile LongFunction<Announcement> resolver;
     private final HttpClient httpClient;
+    private final Duration downloadTimeout;
 
     public SnapshotSyncService(SqliteStore store, SqliteSearchBackend reader, String snapshotUrlTemplate) {
-        this(store, reader, snapshotUrlTemplate, null);
+        this(store, reader, snapshotUrlTemplate, null, DEFAULT_DOWNLOAD_TIMEOUT);
     }
 
     public SnapshotSyncService(SqliteStore store, SqliteSearchBackend reader, String snapshotUrlTemplate,
                                LongFunction<Announcement> resolver) {
+        this(store, reader, snapshotUrlTemplate, resolver, DEFAULT_DOWNLOAD_TIMEOUT);
+    }
+
+    SnapshotSyncService(SqliteStore store, SqliteSearchBackend reader, String snapshotUrlTemplate,
+                        LongFunction<Announcement> resolver, Duration downloadTimeout) {
         this.store = store;
         this.reader = reader;
         this.snapshotUrlTemplate = snapshotUrlTemplate;
         this.resolver = resolver;
+        if (downloadTimeout == null || downloadTimeout.isZero() || downloadTimeout.isNegative()) {
+            throw new IllegalArgumentException("Snapshot download timeout must be positive");
+        }
+        this.downloadTimeout = downloadTimeout;
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     }
 
@@ -72,15 +83,12 @@ public final class SnapshotSyncService {
         long t0 = System.nanoTime();
         try {
             HttpRequest request = HttpRequest.newBuilder().uri(URI.create(ann.url()))
-                    .timeout(Duration.ofSeconds(120)).GET().build();
-            HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    .timeout(downloadTimeout).GET().build();
+            HttpResponse<Path> response = DeadlineHttpClient.sendToFile(httpClient, request, tmp, downloadTimeout);
             if (response.statusCode() != 200) {
                 log.warn("Snapshot v{} download from {} failed with HTTP {}", targetVersion, ann.url(),
                         response.statusCode());
                 return false;
-            }
-            try (InputStream in = response.body()) {
-                Files.copy(in, tmp);
             }
             long downloadMs = (System.nanoTime() - t0) / 1_000_000L;
             long size = Files.size(tmp);

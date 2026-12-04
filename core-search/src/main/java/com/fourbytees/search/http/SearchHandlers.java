@@ -1,5 +1,6 @@
 package com.fourbytees.search.http;
 
+import com.fourbytees.common.http.ApiErrors;
 import com.fourbytees.common.model.Book;
 import com.fourbytees.common.model.SearchResult;
 import com.fourbytees.common.spi.SearchBackend;
@@ -10,6 +11,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -36,15 +38,12 @@ public class SearchHandlers {
     }
 
     private void badRequest(Context ctx, String message) {
-        Map<String, String> body = new LinkedHashMap<>();
-        body.put("error", "Bad Request");
-        body.put("message", message);
-        json(ctx, 400, body);
+        json(ctx, 400, ApiErrors.badRequest(message));
     }
 
     private boolean roleOff(Context ctx) {
         if (roleEnabled.getAsBoolean()) return false;
-        json(ctx, 503, Map.of("error", "Service Unavailable", "message", "Role 'search' is not enabled on this node."));
+        json(ctx, 503, ApiErrors.serviceUnavailable("Role 'search' is not enabled on this node."));
         return true;
     }
 
@@ -87,7 +86,7 @@ public class SearchHandlers {
         String author = ctx.queryParam("author");
         String lang = ctx.queryParam("language");
         if (lang != null && !lang.isBlank()) {
-            lang = lang.trim().toLowerCase();
+            lang = lang.trim().toLowerCase(Locale.ROOT);
             if (!SUPPORTED_LANGUAGES.contains(lang)) {
                 badRequest(ctx, "Language filter '" + lang + "' is not supported. Supported ISO codes: "
                         + SUPPORTED_LANGUAGES);
@@ -114,7 +113,7 @@ public class SearchHandlers {
             result = backend.get().search(q, author, lang, year, offset, limit);
         } catch (Exception e) {
             log.error("Storage or backend failure while executing /search", e);
-            ApiErrors.internalServerError(ctx, gson);
+            json(ctx, ApiErrors.statusForFailure(e), ApiErrors.bodyForFailure(e));
             return;
         }
 
@@ -142,19 +141,20 @@ public class SearchHandlers {
             badRequest(ctx, "Invalid book ID format.");
             return;
         }
+        if (bookId <= 0) {
+            badRequest(ctx, "Invalid book ID format.");
+            return;
+        }
         try {
             Optional<Book> book = backend.get().getBookById(bookId);
             if (book.isPresent()) {
                 json(ctx, 200, book.get());
             } else {
-                Map<String, String> body = new LinkedHashMap<>();
-                body.put("error", "Not Found");
-                body.put("message", "Book with ID " + bookId + " was not found.");
-                json(ctx, 404, body);
+                json(ctx, 404, ApiErrors.notFound("Book with ID " + bookId + " was not found."));
             }
         } catch (Exception e) {
             log.error("Unexpected failure while executing /books/{}", bookId, e);
-            ApiErrors.internalServerError(ctx, gson);
+            json(ctx, ApiErrors.statusForFailure(e), ApiErrors.bodyForFailure(e));
         }
     }
 
@@ -167,7 +167,7 @@ public class SearchHandlers {
             json(ctx, 200, body);
         } catch (Exception e) {
             log.error("Unexpected failure while executing /search/filters", e);
-            ApiErrors.internalServerError(ctx, gson);
+            json(ctx, ApiErrors.statusForFailure(e), ApiErrors.bodyForFailure(e));
         }
     }
 }

@@ -6,6 +6,7 @@
     <artifactId>core-indexing</artifactId>
     <dependencies>
         <dependency><groupId>com.fourbytees</groupId><artifactId>common</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId><type>test-jar</type><scope>test</scope></dependency>
         <dependency><groupId>io.javalin</groupId><artifactId>javalin</artifactId></dependency>
         <dependency><groupId>org.apache.activemq</groupId><artifactId>activemq-broker</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
