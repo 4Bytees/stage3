@@ -62,6 +62,7 @@ services:
       - "7000:80"
 
   webapp:
+    profiles: ["ui"]
     build:
       context: ../../..
       dockerfile: webapp/Dockerfile
