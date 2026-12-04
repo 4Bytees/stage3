@@ -118,6 +118,50 @@ class IntegrationTestUnitTest {
         assertEquals(0, summary.get("gateway_5xx_count"));
     }
 
+    @Test
+    void maxIndexedBooksQueriesAllNodesAndTakesMaximumAcrossMultipleIndexers() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger hits1 = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger hits2 = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger hits3 = new java.util.concurrent.atomic.AtomicInteger();
+
+        HttpServer node1 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer node2 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer node3 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+
+        node1.createContext("/internal/index/status", ex -> {
+            hits1.incrementAndGet();
+            respond(ex, 200, "{\"books_indexed\":3}");
+        });
+        node2.createContext("/internal/index/status", ex -> {
+            hits2.incrementAndGet();
+            respond(ex, 200, "{\"books_indexed\":10}");
+        });
+        node3.createContext("/internal/index/status", ex -> {
+            hits3.incrementAndGet();
+            respond(ex, 503, "{\"error\":\"Service Unavailable\"}");
+        });
+
+        node1.start();
+        node2.start();
+        node3.start();
+        try {
+            String url1 = "http://127.0.0.1:" + node1.getAddress().getPort();
+            String url2 = "http://127.0.0.1:" + node2.getAddress().getPort();
+            String url3 = "http://127.0.0.1:" + node3.getAddress().getPort();
+
+            int max = E2eSmokeCommand.maxIndexedBooks(
+                    new com.fourbytees.devops.monitor.DevopsHttp(), List.of(url1, url2, url3));
+            assertEquals(10, max);
+            assertEquals(1, hits1.get());
+            assertEquals(1, hits2.get());
+            assertEquals(1, hits3.get());
+        } finally {
+            node1.stop(0);
+            node2.stop(0);
+            node3.stop(0);
+        }
+    }
+
     private static void respond(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws java.io.IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json");

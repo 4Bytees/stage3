@@ -8,6 +8,7 @@ import com.fourbytees.devops.monitor.TaskMatrixCommand;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,14 +48,16 @@ public final class E2eSmokeCommand {
         int want = bookIds.size();
         DevopsHttp http = new DevopsHttp();
 
+        List<String> allNodes = new ArrayList<>();
         List<String> crawlNodes = new ArrayList<>();
-        String indexNode = null;
+        List<String> indexNodes = new ArrayList<>();
         List<String> searchNodes = new ArrayList<>();
         String backendName = "";
 
         System.out.println("== whoami");
         for (String rawNode : nodes) {
             String n = DevopsHttp.stripTrailingSlash(rawNode);
+            allNodes.add(n);
             DevopsHttp.Response resp = http.get(n + "/whoami", Duration.ofSeconds(10));
             if (!resp.is2xx() || resp.bodyAsMap() == null) {
                 throw new IllegalStateException("Worker " + n + " /whoami failed: HTTP " + resp.status() + " " + resp.error());
@@ -67,15 +70,21 @@ public final class E2eSmokeCommand {
             Object clusterSize = clusterObj instanceof Map<?, ?> cm ? cm.get("size") : "?";
             System.out.printf("  %s roles=%s backend=%s clusterSize=%s%n", info.get("nodeId"), roles, backend, clusterSize);
             if (roles.contains("crawl")) crawlNodes.add(n);
-            if (roles.contains("index") && indexNode == null) indexNode = n;
+            if (roles.contains("index")) indexNodes.add(n);
             if (roles.contains("search")) searchNodes.add(n);
         }
 
-        if (crawlNodes.isEmpty()) crawlNodes.add(DevopsHttp.stripTrailingSlash(nodes.get(0)));
-        if (indexNode == null) indexNode = DevopsHttp.stripTrailingSlash(nodes.get(0));
-        if (searchNodes.isEmpty()) searchNodes.add(DevopsHttp.stripTrailingSlash(nodes.get(0)));
+        if (crawlNodes.isEmpty()) crawlNodes.add(allNodes.get(0));
+        if (indexNodes.isEmpty()) indexNodes.add(allNodes.get(0));
+        if (searchNodes.isEmpty()) searchNodes.add(allNodes.get(0));
         String primaryCrawl = crawlNodes.get(0);
         String primarySearch = searchNodes.get(0);
+
+        LinkedHashSet<String> statusTargets = new LinkedHashSet<>();
+        statusTargets.addAll(indexNodes);
+        statusTargets.addAll(searchNodes);
+        statusTargets.addAll(allNodes);
+        List<String> indexStatusNodes = new ArrayList<>(statusTargets);
 
         System.out.printf("== seeding %d books across crawl nodes: %s%n", want, crawlNodes);
         SeedCommand.SeedReport seedReport = SeedCommand.seedFromFile(seedFile, crawlNodes, 3, Duration.ofSeconds(15));
@@ -88,9 +97,8 @@ public final class E2eSmokeCommand {
         int indexed = 0;
         while (System.nanoTime() < deadline) {
             DevopsHttp.Response downResp = http.get(primaryCrawl + "/ingest/list", Duration.ofSeconds(5));
-            DevopsHttp.Response idxResp = http.get(indexNode + "/internal/index/status", Duration.ofSeconds(5));
             int down = downResp.bodyAsMap() != null && downResp.bodyAsMap().get("count") instanceof Number n ? n.intValue() : 0;
-            indexed = idxResp.bodyAsMap() != null && idxResp.bodyAsMap().get("books_indexed") instanceof Number n ? n.intValue() : 0;
+            indexed = maxIndexedBooks(http, indexStatusNodes);
             System.out.printf("  downloaded=%d indexed=%d / %d%n", down, indexed, want);
             if (indexed >= want) break;
             Thread.sleep(2_000L);
@@ -140,6 +148,19 @@ public final class E2eSmokeCommand {
         TaskMatrixCommand.run(new String[] {"--worker-url", primarySearch});
         System.out.println("E2E SMOKE PASSED");
         return 0;
+    }
+
+    static int maxIndexedBooks(DevopsHttp http, List<String> candidateNodes) {
+        int max = 0;
+        for (String rawNode : candidateNodes) {
+            String node = DevopsHttp.stripTrailingSlash(rawNode);
+            DevopsHttp.Response idxResp = http.get(node + "/internal/index/status", Duration.ofSeconds(5));
+            if (idxResp.is2xx() && idxResp.bodyAsMap() != null
+                    && idxResp.bodyAsMap().get("books_indexed") instanceof Number n) {
+                max = Math.max(max, n.intValue());
+            }
+        }
+        return max;
     }
 
     static DevopsHttp.Response querySearchWithConvergenceRetry(DevopsHttp http, String targetBaseUrl,
