@@ -26,6 +26,15 @@ public final class VerifyWorkersAndRolesCommand {
     @SuppressWarnings("unchecked")
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-integration-test.jar verify-workers-roles --workers-json <path> [options]");
+            System.out.println("Options:");
+            System.out.println("  --workers-json <path>   JSON config listing ingest, index, search, and role_worker endpoints");
+            System.out.println("  --roles <csv>           Temporary roles applied during in-place role test (default: search)");
+            System.out.println("  --run-id <id>           Run identifier (default: UTC timestamp)");
+            System.out.println("  --runs-dir <path>       Output root directory (default: results/runs)");
+            return 0;
+        }
         Path workersJson = Path.of(parser.require("workers-json"));
         List<String> tempRoles = parser.getCsvList("roles", "search");
         String runId = parser.get("run-id", RunArtifacts.newRunId());

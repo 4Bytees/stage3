@@ -21,6 +21,16 @@ public final class E2eSmokeCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-integration-test.jar e2e-smoke --nodes <url1,url2,...> [options]");
+            System.out.println("Options:");
+            System.out.println("  --nodes <u1,u2,...>          Comma-separated worker URLs (or positional args)");
+            System.out.println("  --seed-file <path>           Book IDs seed file (default: seed/book_ids.txt)");
+            System.out.println("  --gateway-url <url>          Optional public Nginx gateway URL for /search check");
+            System.out.println("  --timeout-seconds <int>      Max seconds to wait for indexing (default: 300)");
+            System.out.println("  --gateway-wait-seconds <int> Max seconds to retry gateway 502/503 convergence (default: 20)");
+            return 0;
+        }
         List<String> nodes = parser.getCsvList("nodes", "");
         if (nodes.isEmpty()) {
             nodes = parser.positionals();
@@ -31,6 +41,7 @@ public final class E2eSmokeCommand {
         Path seedFile = Path.of(parser.get("seed-file", "seed/book_ids.txt"));
         String gatewayUrl = parser.has("gateway-url") ? DevopsHttp.stripTrailingSlash(parser.require("gateway-url")) : null;
         int timeoutSeconds = parser.getInt("timeout-seconds", 300);
+        int gatewayWaitSeconds = Math.max(1, parser.getInt("gateway-wait-seconds", 20));
 
         List<Integer> bookIds = SeedCommand.readBookIds(seedFile);
         int want = bookIds.size();
@@ -107,8 +118,9 @@ public final class E2eSmokeCommand {
         }
 
         String searchTarget = gatewayUrl != null ? gatewayUrl : primarySearch;
-        System.out.println("== checking /search on " + searchTarget);
-        DevopsHttp.Response searchResp = http.get(searchTarget + "/search?q=love", Duration.ofSeconds(10));
+        System.out.println("== checking /search on " + searchTarget + " (waiting up to " + gatewayWaitSeconds + "s for gateway convergence)");
+        DevopsHttp.Response searchResp = querySearchWithConvergenceRetry(
+                http, searchTarget, "love", Duration.ofSeconds(gatewayWaitSeconds), 1_000L);
         if (!Integer.valueOf(200).equals(searchResp.status()) || searchResp.bodyAsMap() == null) {
             throw new IllegalStateException("FAIL: /search returned HTTP " + searchResp.status() + " " + searchResp.error());
         }
@@ -128,5 +140,11 @@ public final class E2eSmokeCommand {
         TaskMatrixCommand.run(new String[] {"--worker-url", primarySearch});
         System.out.println("E2E SMOKE PASSED");
         return 0;
+    }
+
+    static DevopsHttp.Response querySearchWithConvergenceRetry(DevopsHttp http, String targetBaseUrl,
+                                                               String query, Duration maxWait, long pollMs)
+            throws InterruptedException {
+        return http.waitForGatewaySearch(targetBaseUrl, query, maxWait, pollMs);
     }
 }

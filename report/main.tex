@@ -87,8 +87,10 @@ The engineering corrections carried forward into Stage 3 were:
         case-insensitive author matching (\texttt{Locale.ROOT}, escaped \texttt{\%}, \texttt{\_},
         and backslash) across both backends.
   \item Modularize shared contracts into \texttt{common-api}, decouple Design A snapshots via the
-        \texttt{SnapshotSupport} SPI, split HTTP routers and diagnostics by SRP, and migrate all
-        shell/Python tooling to typed Java 17 modules under \texttt{devops/*}.
+        \texttt{SnapshotSupport} SPI and Design B diagnostics via the
+        \texttt{ClusterDiagnosticsSupport} SPI (zero backend imports in \texttt{worker}), split
+        HTTP routers and diagnostics by SRP, and migrate all shell/Python tooling to typed Java 17
+        modules under \texttt{devops/*}.
 \end{enumerate}
 
 The comparison determines whether snapshot distribution or distributed in-memory partitioning best
@@ -140,28 +142,56 @@ direct laboratory measurements.
 \end{tikzpicture}
 \end{center}
 
-\subsection*{Physical hosts and replica configuration}
+\subsection*{Physical hosts, supporting services, worker replicas, and thread counts}
 The checked-in examples use documentation-only addresses; replace them with laboratory addresses
-before launch. Actual worker roles are configured via each host's \texttt{ROLES} variable.
+before launch. We report \textbf{physical hosts}, \textbf{supporting infrastructure} (Consul,
+ActiveMQ Classic, Nginx gateway), \textbf{worker identities} (\texttt{WORKER\_ID}), \textbf{process
+replicas}, and \textbf{internal thread pools} separately so physical scaling is never conflated
+with process or thread concurrency:
 
 \begin{center}
-\begin{tabular}{llll}
+\begin{tabular}{lllll}
 \toprule
-Host & Services & Worker HTTP & Hazelcast\\
+Physical host & Supporting services & Application worker & Worker HTTP & Hazelcast\\
 \midrule
-node1 & Consul, ActiveMQ, Nginx gateway, worker & 7080 & 5701\\
-node2 & worker & 7081 & 5701\\
-node3 & worker & 7082 & 5701\\
-node4 & worker & 7083 & 5701\\
+node1 & Consul, ActiveMQ, Nginx gateway (7000) & \texttt{worker-node1} (\texttt{ROLES}) & 7080 & 5701\\
+node2 & --- & \texttt{worker-node2} (\texttt{ROLES}) & 7081 & 5701\\
+node3 & --- & \texttt{worker-node3} (\texttt{ROLES}) & 7082 & 5701\\
+node4 & --- & \texttt{worker-node4} (\texttt{ROLES}) & 7083 & 5701\\
 \bottomrule
 \end{tabular}
 \end{center}
 
+Default internal thread pools per worker JVM are \texttt{CRAWL\_THREADS=2},
+\texttt{INDEX\_JMS\_CONSUMERS=1}, \texttt{INDEX\_WORKER\_THREADS=2}, and
+\texttt{SQLITE\_READ\_POOL=4} (Design A); any deviation in laboratory runs is recorded in run
+metadata alongside the number of physical hosts and worker processes.
+
+\subsection*{Coordination, durability/visibility rules, and Single Points of Failure}
 All local and multi-host Compose profiles configure \texttt{HZ\_CP\_MEMBER\_COUNT=0} (pure AP mode
 without CP Subsystem), avoiding CP quorum stalls on 2-node baselines (\texttt{baseline-2n}) and
-during multi-node failure tests. Design B defaults to one synchronous backup per index partition
-(\texttt{HZ\_INDEX\_BACKUP\_COUNT=1}). Design A backs up Hazelcast coordination maps, while local
-SQLite files are distributed through versioned HTTP snapshots verified by SHA-256.
+during multi-node failure tests. Durability and visibility contracts are explicit:
+\begin{itemize}
+  \item \textbf{Design A (local SQLite snapshots):} indexed documents become visible to search
+        workers only after an index worker builds a consistent \texttt{VACUUM INTO} snapshot,
+        announces its URL and SHA-256 in Hazelcast, and each search worker downloads, verifies, and
+        atomically swaps it inside one SQLite write transaction. Local SQLite files survive a
+        worker container restart on the same host volume, while Hazelcast coordination maps hold
+        one synchronous RAM backup (\texttt{HZ\_BACKUP\_COUNT=1}).
+  \item \textbf{Design B (partitioned Hazelcast RAM index):} mutations execute via entry processors
+        with synchronous backups (\texttt{HZ\_INDEX\_BACKUP\_COUNT=1}, zero async backups), making
+        indexed documents immediately visible to all search workers upon commit. Because index and
+        default document maps (\texttt{DOCUMENT\_STORE=hazelcast}) reside in cluster RAM, surviving
+        a single-node loss guarantees zero data loss, whereas losing more than
+        \texttt{HZ\_INDEX\_BACKUP\_COUNT} members simultaneously loses partitions and requires
+        rebuilding from durable sources.
+  \item \textbf{Single Points of Failure (SPOFs):} in the supplied single-coordinator laboratory
+        profiles, \texttt{node1} hosts the single Consul \texttt{-dev} agent, the single ActiveMQ
+        Classic broker (with persistent volume \texttt{activemq\_data}), and the single public
+        Nginx gateway. Stopping \texttt{node1}'s supporting services halts new service discovery
+        updates, asynchronous event brokering, or public entry; chaos tests target worker nodes
+        separately from these documented supporting SPOFs.
+\end{itemize}
 
 \subsection*{Worker matrix, discovery, and public API isolation}
 \texttt{WORKER\_ID} and \texttt{NODE\_HOST} identify the instance serving each HTTP request via
@@ -203,18 +233,39 @@ Real unique postings counts are computed directly with \texttt{BodyTokenizer} ra
         maximum latencies. Resource telemetry (CPU, resident memory, network, and block I/O across
         workers and supporting services) is sampled concurrently during ingestion, indexing,
         incremental updates, search, and chaos phases.
-  \item \textbf{Controlled parallel chaos (1, 2, and 3 simultaneous nodes):} chaos experiments stop
-        1, 2, or 3 containers concurrently via \texttt{CompletableFuture} under active search,
-        ingestion, and indexing traffic, snapshot \texttt{/internal/diagnostics/cluster}
-        before/during/after, and analyze availability phases strictly separately from post-recovery
-        integrity reconciliation (\texttt{confirmed\_lost}, \texttt{in\_flight\_or\_pending}, and
-        \texttt{duplicate\_result\_ids}).
+  \item \textbf{Controlled parallel chaos (1, 2, and 3 simultaneous nodes) and limit tests:} chaos
+        experiments stop 1, 2, or 3 containers concurrently via \texttt{CompletableFuture} under
+        active search, ingestion, and indexing traffic, snapshot
+        \texttt{/internal/diagnostics/cluster} before/during/after, and analyze availability phases
+        strictly separately from post-recovery integrity reconciliation (\texttt{confirmed\_lost},
+        \texttt{in\_flight\_or\_pending}, and \texttt{duplicate\_result\_ids}). Whenever the number
+        of simultaneously stopped nodes exceeds the declared fault-tolerance budget
+        (\texttt{--declared-tolerance-nodes}, matching \texttt{HZ\_INDEX\_BACKUP\_COUNT=1}), the
+        run is explicitly flagged as a \textbf{limit test} (\texttt{limit\_test=true} in
+        \texttt{chaos.json} and \texttt{(limit test)} in Table~\ref{tab:chaos-integrity}).
 \end{enumerate}
 
-The baseline topology is two physical nodes (\texttt{baseline-2n}); additional configurations are
-three nodes (\texttt{3n}), four nodes (\texttt{4n}), and \texttt{process-scaling}. Paired Design A
-and Design B runs are checked automatically by \texttt{PairedRunValidator}
-(\texttt{report --strict-pairing}) before rendering report figures and tables.
+\textbf{Physical vs.\ process scaling and evaluation metrics:} physical node scaling
+(\texttt{baseline-2n}, \texttt{3n}, \texttt{4n}) is measured and reported strictly separately from
+same-host replica scaling (\texttt{process-scaling}), and \texttt{ChartRenderer} preserves
+\texttt{scaling\_configuration} boundaries in every plot. Paired Design A and Design B runs are
+validated automatically by \texttt{PairedRunValidator} (\texttt{report --strict-pairing}). All six
+Stage 3 evaluation dimensions are captured directly:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Dimension & Measured metrics & Raw artifact\\
+\midrule
+Ingestion & Throughput (docs/s), elapsed time per tier & \texttt{ingestion-indexing.csv}\\
+Indexing & Tier \& fixed-batch docs/s, real postings/s, \texttt{index\_size\_MB} & \texttt{incremental-indexing.csv}\\
+Search & req/s, mean, p50, p95, p99, max latency, 95 \% CI & \texttt{search-aggregated.csv}\\
+Index freshness & Commit-to-\texttt{/search} visibility per probe (ms) & \texttt{freshness.csv}\\
+Resource use & CPU \%, resident MiB, Net/Block I/O (workers + support services) & \texttt{resources.csv}\\
+Recovery & Consul/Nginx propagation (ms), chaos availability \& integrity & \texttt{discovery-lifecycle.json}, \texttt{chaos.json}\\
+\bottomrule
+\end{tabular}
+\end{center}
 
 \section*{5. Results}
 \addcontentsline{toc}{section}{5. Results}

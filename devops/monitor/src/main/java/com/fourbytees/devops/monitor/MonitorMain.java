@@ -45,6 +45,20 @@ public final class MonitorMain {
 
     private static int runResourceSampler(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-monitor.jar resource-sampler [options]");
+            System.out.println("Options:");
+            System.out.println("  --containers <c1,c2,...>          Local Docker container names to sample");
+            System.out.println("  --remote-docker-urls <u1,u2,...>  Optional remote Docker Engine HTTP URLs (e.g. http://host:2375)");
+            System.out.println("  --design <design-a|design-b>      Design label recorded in resources.csv (default: unknown)");
+            System.out.println("  --scaling-configuration <cfg>     Scaling config label (default: unspecified)");
+            System.out.println("  --phase <name>                    Phase label (default: manual)");
+            System.out.println("  --duration-seconds <int>          Sampling duration in seconds (default: 15)");
+            System.out.println("  --interval-ms <long>              Poll interval in ms (default: 1000)");
+            System.out.println("  --run-id <id>                     Run identifier (default: UTC timestamp)");
+            System.out.println("  --runs-dir <path>                 Output root directory (default: results/runs)");
+            return 0;
+        }
         List<String> containers = parser.getCsvList("containers", "");
         List<String> remotes = parser.getCsvList("remote-docker-urls", "");
         if (containers.isEmpty() && remotes.isEmpty()) {

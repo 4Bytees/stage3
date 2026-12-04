@@ -146,4 +146,29 @@ public final class DevopsHttp {
     public static String encodeParam(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
+
+    /**
+     * Bounded retry loop waiting for the public Nginx/Consul-Template gateway to converge after
+     * workers flip to {@code /ready 200}. Retries only transient upstream propagation responses
+     * ({@code null}/connection error, HTTP {@code 502}, or HTTP {@code 503}).
+     */
+    public Response waitForGatewaySearch(String targetBaseUrl, String query, Duration maxWait, long pollMs)
+            throws InterruptedException {
+        String url = stripTrailingSlash(targetBaseUrl) + "/search?q=" + encodeParam(query);
+        long deadlineNanos = System.nanoTime() + Math.max(1L, maxWait.toNanos());
+        long sleepMs = Math.max(50L, pollMs);
+        Response last = null;
+        while (true) {
+            last = get(url, Duration.ofSeconds(10));
+            Integer st = last.status();
+            if (st != null && st != 502 && st != 503) {
+                return last;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                return last;
+            }
+            long remainingMs = Math.max(1L, (deadlineNanos - System.nanoTime()) / 1_000_000L);
+            Thread.sleep(Math.min(sleepMs, remainingMs));
+        }
+    }
 }

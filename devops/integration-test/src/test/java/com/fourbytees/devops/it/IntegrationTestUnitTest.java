@@ -68,6 +68,56 @@ class IntegrationTestUnitTest {
         }
     }
 
+    @Test
+    void everyIntegrationSubcommandSupportsHelpAndE2eSmokeRetriesTransientGateway502() throws Exception {
+        for (String cmd : List.of("e2e-smoke", "verify-workers-roles", "verify-discovery")) {
+            assertEquals(0, IntegrationTestMain.dispatch(new String[] {cmd, "--help"}), cmd + " --help");
+            assertEquals(0, IntegrationTestMain.dispatch(new String[] {cmd, "-h"}), cmd + " -h");
+        }
+
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer gw = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gw.createContext("/search", ex -> {
+            int n = attempts.incrementAndGet();
+            if (n <= 2) {
+                respond(ex, 502, "{\"error\":\"Bad Gateway\"}");
+            } else {
+                respond(ex, 200, "{\"total\":3,\"results\":[]}");
+            }
+        });
+        gw.start();
+        try {
+            String base = "http://127.0.0.1:" + gw.getAddress().getPort();
+            var resp = E2eSmokeCommand.querySearchWithConvergenceRetry(
+                    new com.fourbytees.devops.monitor.DevopsHttp(), base, "love",
+                    java.time.Duration.ofSeconds(5), 50L);
+            assertEquals(200, resp.status());
+            assertEquals(3, attempts.get());
+        } finally {
+            gw.stop(0);
+        }
+    }
+
+    @Test
+    void discoveryLifecycleComputesConsulAndGatewayPropagationDurations() {
+        List<Map<String, Object>> events = List.of(
+                Map.of("event", "removed_search_role", "epoch_ms", 10_000L, "worker_id", "worker-w3"),
+                Map.of("event", "restored_search_role", "epoch_ms", 20_000L, "worker_id", "worker-w3")
+        );
+        List<Map<String, Object>> observations = List.of(
+                Map.of("epoch_ms", 11_000L, "passing_service_ids", "worker-w3;worker-w4", "gateway_http_status", 200, "gateway_worker_id", "worker-w3"),
+                Map.of("epoch_ms", 13_200L, "passing_service_ids", "worker-w4", "gateway_http_status", 200, "gateway_worker_id", "worker-w4"),
+                Map.of("epoch_ms", 22_500L, "passing_service_ids", "worker-w3;worker-w4", "gateway_http_status", 200, "gateway_worker_id", "worker-w3")
+        );
+        Map<String, Object> summary = VerifyDiscoveryLifecycleCommand.computePropagationSummary(
+                "worker-w3", events, observations);
+        assertEquals(3_200L, summary.get("consul_deregistration_ms"));
+        assertEquals(2_500L, summary.get("consul_reregistration_ms"));
+        assertEquals(1, summary.get("gateway_routed_to_removed_worker_after_toggle_count"));
+        assertEquals(1_000L, summary.get("gateway_last_routed_to_removed_worker_after_ms"));
+        assertEquals(0, summary.get("gateway_5xx_count"));
+    }
+
     private static void respond(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws java.io.IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json");

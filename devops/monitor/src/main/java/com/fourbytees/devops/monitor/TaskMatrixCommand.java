@@ -18,6 +18,15 @@ public final class TaskMatrixCommand {
     @SuppressWarnings("unchecked")
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of("csv", "include-entries"));
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-monitor.jar task-matrix --worker-url <http://host:port> [options]");
+            System.out.println("Options:");
+            System.out.println("  --worker-url <url>   Worker base URL exposing /internal/ledger/matrix");
+            System.out.println("  --csv                Print matrix in CSV format instead of ASCII table");
+            System.out.println("  --output <path>      Optional path to write CSV matrix file");
+            System.out.println("  --include-entries    Also print recent /internal/ledger entries as JSON");
+            return 0;
+        }
         String workerUrl = parser.has("worker-url")
                 ? parser.require("worker-url")
                 : (parser.positionals().isEmpty() ? null : parser.positionals().get(0));

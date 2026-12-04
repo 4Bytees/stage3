@@ -22,7 +22,9 @@ class ClusterSmokeIT {
         String nodes = System.getProperty("cluster.nodes",
                 "http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004");
         String gateway = System.getProperty("cluster.gateway", "http://localhost:7000");
-        String seedFile = System.getProperty("cluster.seedFile", "../../seed/book_ids.txt");
+        String defaultSeed = java.nio.file.Files.isRegularFile(java.nio.file.Path.of("seed/book_ids.txt"))
+                ? "seed/book_ids.txt" : "../../seed/book_ids.txt";
+        String seedFile = System.getProperty("cluster.seedFile", defaultSeed);
 
         List<String> args = new ArrayList<>();
         args.add("--nodes");

@@ -8,7 +8,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Serves the deterministic realistic Gutenberg-compatible corpus over HTTP for benchmarks and chaos runs.
@@ -19,6 +21,16 @@ public final class CorpusServerCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-automation.jar corpus-server [options]");
+            System.out.println("Options:");
+            System.out.println("  --bind <ip>              Bind address (default: 0.0.0.0)");
+            System.out.println("  --port <int>             HTTP port (default: 8090)");
+            System.out.println("  --words-per-book <int>   Words per synthetic book (default: 400)");
+            System.out.println("  --vocab-size <int>       Zipf vocabulary size (default: 2000)");
+            System.out.println("  --seed <long>            Deterministic PRNG seed (default: 42)");
+            return 0;
+        }
         String bind = parser.get("bind", "0.0.0.0");
         int port = parser.getInt("port", 8090);
         int wordsPerBook = parser.getInt("words-per-book", DeterministicCorpusGenerator.DEFAULT_WORDS_PER_BOOK);
@@ -33,6 +45,9 @@ public final class CorpusServerCommand {
         CountDownLatch shutdown = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop(1);
+            if (server.getExecutor() instanceof ExecutorService exec) {
+                exec.shutdownNow();
+            }
             shutdown.countDown();
         }, "corpus-server-shutdown"));
         shutdown.await();
@@ -41,7 +56,14 @@ public final class CorpusServerCommand {
 
     public static HttpServer startServer(String bind, int port, DeterministicCorpusGenerator generator) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(bind, port), 0);
-        server.setExecutor(Executors.newFixedThreadPool(Math.max(4, Runtime.getRuntime().availableProcessors())));
+        AtomicInteger threadNum = new AtomicInteger();
+        server.setExecutor(Executors.newFixedThreadPool(
+                Math.max(4, Runtime.getRuntime().availableProcessors()),
+                r -> {
+                    Thread t = new Thread(r, "corpus-http-" + threadNum.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                }));
         server.createContext("/", exchange -> {
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
                 exchange.sendResponseHeaders(405, -1);

@@ -8,6 +8,8 @@ in Java 17 under three Maven modules built by `mvn clean package`:
 - `devops/integration-test/target/devops-integration-test.jar`
 
 All raw artifacts are written under the canonical git-ignored directory **`results/runs/<run_id>/`**.
+Every subcommand across all three JARs accepts `--help` (or `-h`) to display its options. Multi-line
+examples below use POSIX `\`; on Windows PowerShell run each command on a single line (or use `` ` ``).
 
 ## 1. Worker attribution and live role change
 
@@ -33,7 +35,8 @@ java -jar devops/integration-test/target/devops-integration-test.jar verify-disc
 ```
 
 Samples Consul passing `search-worker` instances and Nginx gateway responses with UTC timestamps,
-writing `discovery-lifecycle.{json,csv,md}`.
+computing exact Consul deregistration/reregistration and Nginx propagation durations (ms) in
+`discovery-lifecycle.{json,csv,md}`.
 
 ## 3. Live task matrix, cluster watch, and resource sampling
 
@@ -101,15 +104,19 @@ java -jar devops/automation/target/devops-automation.jar chaos \
   --ingest-url http://192.168.1.101:7080 \
   --index-url http://192.168.1.102:7081 \
   --containers stage3-worker-2,stage3-worker-3 \
+  --declared-tolerance-nodes 1 \
   --ready-urls http://192.168.1.103:7082,http://192.168.1.104:7083 \
   --warmup-seconds 10 --failure-seconds 20 --recovery-seconds 25 \
   --confirm-disruption
 ```
 
-Containers are stopped and restarted in parallel (`CompletableFuture`), cluster diagnostics are
-snapshotted before/during/after (`chaos-cluster-diagnostics.json`), resource telemetry runs
-concurrently, and `chaos-availability.csv` is recorded independently from `chaos-integrity.csv`
-(which distinguishes `confirmed_lost`, `in_flight_or_pending`, and `duplicate_result_ids`).
+Stopping more containers than `--declared-tolerance-nodes` (default `1`) automatically marks the
+run as a **limit test** (`limit_test: true` in `chaos.json` and `(limit test)` in
+`table_chaos_integrity.tex`). Containers are stopped and restarted in parallel (`CompletableFuture`),
+cluster diagnostics are snapshotted before/during/after (`chaos-cluster-diagnostics.json`), resource
+telemetry runs concurrently, and `chaos-availability.csv` is recorded independently from
+`chaos-integrity.csv` (which distinguishes `confirmed_lost`, `in_flight_or_pending`, and
+`duplicate_result_ids`).
 
 ## 6. Pure-Java report figures and LaTeX tables
 

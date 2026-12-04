@@ -36,6 +36,34 @@ public final class ChaosCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of("confirm-disruption"));
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-automation.jar chaos [options] --confirm-disruption");
+            System.out.println("Required:");
+            System.out.println("  --gateway-url <url>             Public Nginx gateway base URL");
+            System.out.println("  --ingest-url <url>              Crawl worker base URL");
+            System.out.println("  --index-url <url>               Index worker base URL");
+            System.out.println("  --containers <c1[,c2[,c3]]>     1, 2, or 3 Docker containers to stop simultaneously");
+            System.out.println("  --confirm-disruption            Explicit safety confirmation flag");
+            System.out.println("Optional:");
+            System.out.println("  --design <design-a|design-b>    Design label (default: unknown)");
+            System.out.println("  --scaling-configuration <cfg>   Scaling config label (default: unspecified)");
+            System.out.println("  --declared-tolerance-nodes <n>  Declared fault-tolerance node budget (default: 1);");
+            System.out.println("                                  stopping > n containers is explicitly marked limit_test=true");
+            System.out.println("  --ready-urls <csv>              Worker base URLs polled for /ready during chaos");
+            System.out.println("  --diagnostics-urls <csv>        Worker URLs snapshotted for /internal/diagnostics/cluster");
+            System.out.println("  --telemetry-containers <csv>    Containers sampled for CPU/memory (default: --containers)");
+            System.out.println("  --remote-docker-urls <csv>      Optional remote Docker Engine HTTP URLs");
+            System.out.println("  --warmup-seconds <n>            Warm-up phase seconds (default: 10)");
+            System.out.println("  --failure-seconds <n>           Unavailable window seconds (default: 20)");
+            System.out.println("  --recovery-seconds <n>          Recovery window seconds (default: 25)");
+            System.out.println("  --interval-seconds <sec>        Traffic probe interval in seconds (default: 0.25)");
+            System.out.println("  --book-id-start <n>             Starting deterministic book ID (default: 200000)");
+            System.out.println("  --max-ingest-books <n>          Max books attempted during chaos (default: 15)");
+            System.out.println("  --max-index-updates <n>         Max index update attempts during chaos (default: 100)");
+            System.out.println("  --run-id <id>                   Run identifier (default: UTC timestamp)");
+            System.out.println("  --runs-dir <path>               Output root directory (default: results/runs)");
+            return 0;
+        }
         String gatewayUrl = DevopsHttp.stripTrailingSlash(parser.require("gateway-url"));
         String ingestUrl = DevopsHttp.stripTrailingSlash(parser.require("ingest-url"));
         String indexUrl = DevopsHttp.stripTrailingSlash(parser.require("index-url"));
@@ -65,6 +93,8 @@ public final class ChaosCommand {
         int warmupSeconds = parser.getInt("warmup-seconds", 10);
         int failureSeconds = parser.getInt("failure-seconds", 20);
         int recoverySeconds = parser.getInt("recovery-seconds", 25);
+        int declaredToleranceNodes = Math.max(0, parser.getInt("declared-tolerance-nodes", 1));
+        boolean limitTest = containers.size() > declaredToleranceNodes;
         long intervalMs = Math.max(50L, Math.round(parser.getDouble("interval-seconds", 0.25) * 1000.0));
         int bookIdStart = parser.getInt("book-id-start", 200_000);
         int maxIngestBooks = parser.getInt("max-ingest-books", 15);
@@ -95,9 +125,12 @@ public final class ChaosCommand {
                 http, ingestUrl, indexUrl, stop, phase, observations, attemptedIds, ingestedIds, indexedIds,
                 indexAttempts, maxIndexUpdates, intervalMs), "chaos-index");
 
-        List<String> stoppedContainers = new ArrayList<>();
+        List<String> stoppedContainers = Collections.synchronizedList(new ArrayList<>());
         double unavailableDurationSec = 0.0;
         double recoveryDurationSec = 0.0;
+
+        // Wait for Nginx/Consul gateway convergence before warm-up so cold-start 502s do not skew baseline
+        http.waitForGatewaySearch(gatewayUrl, "commonterm", Duration.ofSeconds(20), 1_000L);
 
         try (ResourceSampler sampler = new ResourceSampler(
                 telemetryContainers, remoteDockerUrls, runId, design, scaling, 1_000L)) {
@@ -114,8 +147,7 @@ public final class ChaosCommand {
             phase.set("unavailable_window");
             sampler.setPhase("unavailable_window");
             long unavailStart = System.nanoTime();
-            dockerActionParallel("stop", containers);
-            stoppedContainers.addAll(containers);
+            dockerStopParallelTracked(containers, stoppedContainers);
             clusterDiagnostics.put("during", captureClusterDiagnostics(http, diagnosticUrls));
             Thread.sleep(failureSeconds * 1000L);
             unavailableDurationSec = (System.nanoTime() - unavailStart) / 1_000_000_000.0;
@@ -123,7 +155,11 @@ public final class ChaosCommand {
             phase.set("recovery");
             sampler.setPhase("recovery");
             long recStart = System.nanoTime();
-            dockerActionParallel("start", stoppedContainers);
+            List<String> toRestart;
+            synchronized (stoppedContainers) {
+                toRestart = new ArrayList<>(stoppedContainers);
+            }
+            dockerActionParallel("start", toRestart);
             stoppedContainers.clear();
             Thread.sleep(recoverySeconds * 1000L);
             recoveryDurationSec = (System.nanoTime() - recStart) / 1_000_000_000.0;
@@ -134,21 +170,35 @@ public final class ChaosCommand {
             searchThread.join(10_000L);
             ingestThread.join(15_000L);
             indexThread.join(15_000L);
+            if (searchThread.isAlive()) searchThread.interrupt();
+            if (ingestThread.isAlive()) ingestThread.interrupt();
+            if (indexThread.isAlive()) indexThread.interrupt();
             clusterDiagnostics.put("after", captureClusterDiagnostics(http, diagnosticUrls));
             sampler.stop();
             resourceSamples = sampler.samples();
         } finally {
             stop.set(true);
-            if (!stoppedContainers.isEmpty()) {
-                dockerActionParallel("start", stoppedContainers);
+            List<String> remaining;
+            synchronized (stoppedContainers) {
+                remaining = new ArrayList<>(stoppedContainers);
             }
+            if (!remaining.isEmpty()) {
+                dockerActionParallel("start", remaining);
+                stoppedContainers.clear();
+            }
+        }
+
+        List<Map<String, Object>> obsSnapshot;
+        synchronized (observations) {
+            obsSnapshot = new ArrayList<>(observations);
         }
 
         // Post-recovery integrity reconciliation checking /ingest/status/{id} + /search
         List<Map<String, Object>> integrityRows = reconcileIntegrity(
                 http, gatewayUrl, ingestUrl, attemptedIds, ingestedIds, indexedIds);
         List<Map<String, Object>> availabilityRows = summarizeAvailability(
-                runId, design, scaling, containers.size(), observations, unavailableDurationSec, recoveryDurationSec);
+                runId, design, scaling, containers.size(), declaredToleranceNodes, limitTest,
+                obsSnapshot, unavailableDurationSec, recoveryDurationSec);
         List<Map<String, Object>> resourceRows = resourceSamples.stream().map(ResourceSample::toRow).toList();
 
         Map<String, Object> root = new LinkedHashMap<>();
@@ -158,11 +208,13 @@ public final class ChaosCommand {
         root.put("environment", EnvironmentMetadata.capture());
         root.put("containers", containers);
         root.put("stopped_nodes", containers.size());
+        root.put("declared_tolerance_nodes", declaredToleranceNodes);
+        root.put("limit_test", limitTest);
         root.put("unavailable_duration_seconds", StatsCalculator.round3(unavailableDurationSec));
         root.put("recovery_duration_seconds", StatsCalculator.round3(recoveryDurationSec));
         root.put("availability", availabilityRows);
         root.put("integrity", integrityRows);
-        root.put("observations", observations);
+        root.put("observations", obsSnapshot);
         root.put("cluster_diagnostics", clusterDiagnostics);
         root.put("resource_samples", resourceRows);
 
@@ -170,10 +222,10 @@ public final class ChaosCommand {
         RunArtifacts.writeJson(outDir.resolve("chaos-cluster-diagnostics.json"), clusterDiagnostics);
         RunArtifacts.writeCsv(outDir.resolve("chaos-traffic.csv"), List.of(
                 "timestamp", "phase", "operation", "book_id", "http_status", "latency_ms",
-                "worker_id", "node_host", "error"), observations);
+                "worker_id", "node_host", "error"), obsSnapshot);
         RunArtifacts.writeCsv(outDir.resolve("chaos-availability.csv"), List.of(
-                "run_id", "design", "scaling_configuration", "stopped_nodes", "phase",
-                "search_samples", "http_200", "http_5xx_or_timeout", "other_status",
+                "run_id", "design", "scaling_configuration", "stopped_nodes", "declared_tolerance_nodes", "limit_test",
+                "phase", "search_samples", "http_200", "http_5xx_or_timeout", "other_status",
                 "ingest_errors", "index_errors", "mean_latency_ms", "p95_latency_ms", "max_latency_ms",
                 "unavailable_duration_seconds", "recovery_duration_seconds"), availabilityRows);
         RunArtifacts.writeCsv(outDir.resolve("chaos-integrity.csv"), List.of(
@@ -181,10 +233,21 @@ public final class ChaosCommand {
                 "in_flight_or_pending", "confirmed_lost", "duplicate_result_ids", "http_status", "ingest_status"),
                 integrityRows);
         RunArtifacts.writeCsv(outDir.resolve("resources.csv"), ResourceSample.CSV_COLUMNS, resourceRows);
-        writeChaosMarkdown(outDir.resolve("chaos.md"), runId, design, scaling, containers, availabilityRows, integrityRows);
+        writeChaosMarkdown(outDir.resolve("chaos.md"), runId, design, scaling, containers,
+                declaredToleranceNodes, limitTest, availabilityRows, integrityRows);
 
         System.out.println(outDir.toAbsolutePath());
         return 0;
+    }
+
+    static void dockerStopParallelTracked(List<String> containers, List<String> stoppedTracker) throws Exception {
+        List<CompletableFuture<Void>> futures = containers.stream()
+                .map(container -> CompletableFuture.runAsync(() -> {
+                    runDockerAction("stop", container);
+                    stoppedTracker.add(container);
+                }))
+                .toList();
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(60, TimeUnit.SECONDS);
     }
 
     static void dockerActionParallel(String action, List<String> containers) throws Exception {
@@ -344,6 +407,14 @@ public final class ChaosCommand {
     static List<Map<String, Object>> summarizeAvailability(String runId, String design, String scaling,
                                                            int stoppedNodes, List<Map<String, Object>> observations,
                                                            double unavailableDurationSec, double recoveryDurationSec) {
+        return summarizeAvailability(runId, design, scaling, stoppedNodes, 1, stoppedNodes > 1,
+                observations, unavailableDurationSec, recoveryDurationSec);
+    }
+
+    static List<Map<String, Object>> summarizeAvailability(String runId, String design, String scaling,
+                                                           int stoppedNodes, int declaredToleranceNodes, boolean limitTest,
+                                                           List<Map<String, Object>> observations,
+                                                           double unavailableDurationSec, double recoveryDurationSec) {
         List<Map<String, Object>> rows = new ArrayList<>();
         for (String phaseName : List.of("warmup", "unavailable_window", "recovery")) {
             List<Map<String, Object>> phaseItems = observations.stream()
@@ -376,6 +447,8 @@ public final class ChaosCommand {
             row.put("design", design);
             row.put("scaling_configuration", scaling);
             row.put("stopped_nodes", stoppedNodes);
+            row.put("declared_tolerance_nodes", declaredToleranceNodes);
+            row.put("limit_test", limitTest);
             row.put("phase", phaseName);
             row.put("search_samples", searchItems.size());
             row.put("http_200", http200);
@@ -448,7 +521,8 @@ public final class ChaosCommand {
     }
 
     private static void writeChaosMarkdown(Path path, String runId, String design, String scaling,
-                                           List<String> containers, List<Map<String, Object>> availability,
+                                           List<String> containers, int declaredToleranceNodes, boolean limitTest,
+                                           List<Map<String, Object>> availability,
                                            List<Map<String, Object>> integrity) throws Exception {
         long lost = integrity.stream().filter(r -> Boolean.TRUE.equals(r.get("confirmed_lost"))).count();
         long pending = integrity.stream().filter(r -> Boolean.TRUE.equals(r.get("in_flight_or_pending"))).count();
@@ -458,6 +532,10 @@ public final class ChaosCommand {
         md.append("- Design: `").append(design).append("`, Scaling: `").append(scaling).append("`\n");
         md.append("- Simultaneously stopped containers (").append(containers.size()).append("): `")
                 .append(String.join(", ", containers)).append("`\n");
+        md.append("- Declared fault-tolerance budget: ").append(declaredToleranceNodes)
+                .append(" node(s) — Classification: **")
+                .append(limitTest ? "LIMIT TEST (exceeds declared tolerance)" : "Within declared tolerance")
+                .append("**\n");
         md.append("- Post-recovery integrity: checked=").append(integrity.size())
                 .append(", confirmed_lost=").append(lost)
                 .append(", in_flight_or_pending=").append(pending)

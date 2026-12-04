@@ -75,5 +75,17 @@ class MonitorUnitTest {
         assertEquals(60, parsed.getInt("duration-seconds", 15));
         assertTrue(parsed.flag("csv"));
         assertEquals(List.of("pos1"), parsed.positionals());
+
+        assertTrue(ArgParser.parse(new String[] {"--help"}, Set.of()).isHelpRequested());
+        assertTrue(ArgParser.parse(new String[] {"-h"}, Set.of()).isHelpRequested());
+        assertTrue(ArgParser.parse(new String[] {"--worker-url", "--help"}, Set.of()).isHelpRequested());
+    }
+
+    @Test
+    void everyMonitorSubcommandAcceptsHelpAndShortHelpCleanly() {
+        for (String cmd : List.of("task-matrix", "cluster-watch", "resource-sampler")) {
+            assertEquals(0, MonitorMain.dispatch(new String[] {cmd, "--help"}), cmd + " --help");
+            assertEquals(0, MonitorMain.dispatch(new String[] {cmd, "-h"}), cmd + " -h");
+        }
     }
 }

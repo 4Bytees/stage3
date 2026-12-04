@@ -151,8 +151,37 @@ class AutomationUnitTest {
         Map<String, Object> unavail = summary.get(1);
         assertEquals("unavailable_window", unavail.get("phase"));
         assertEquals(2, unavail.get("stopped_nodes"));
+        assertEquals(1, unavail.get("declared_tolerance_nodes"));
+        assertEquals(Boolean.TRUE, unavail.get("limit_test"));
         assertEquals(1L, unavail.get("http_5xx_or_timeout"));
         assertEquals(1L, unavail.get("ingest_errors"));
         assertEquals(1L, unavail.get("index_errors"));
+    }
+
+    @Test
+    void chaosLatexTableLabelsLimitTestsAndEveryAutomationSubcommandSupportsHelp() throws Exception {
+        for (String cmd : List.of("corpus-server", "seed", "benchmark", "chaos", "report")) {
+            assertEquals(0, AutomationMain.dispatch(new String[] {cmd, "--help"}), cmd + " --help");
+            assertEquals(0, AutomationMain.dispatch(new String[] {cmd, "-h"}), cmd + " -h");
+        }
+
+        Map<String, Object> limitChaos = new LinkedHashMap<>();
+        limitChaos.put("run_id", "limit-run");
+        limitChaos.put("design", "design-b");
+        limitChaos.put("stopped_nodes", 2);
+        limitChaos.put("declared_tolerance_nodes", 1);
+        limitChaos.put("limit_test", true);
+        limitChaos.put("availability", List.of(
+                Map.of("phase", "warmup", "http_200", 10, "http_5xx_or_timeout", 0),
+                Map.of("phase", "unavailable_window", "http_200", 0, "http_5xx_or_timeout", 10),
+                Map.of("phase", "recovery", "http_200", 10, "http_5xx_or_timeout", 0)
+        ));
+        limitChaos.put("integrity", List.of());
+
+        Path outDir = tempDir.resolve("limit-tex");
+        com.fourbytees.devops.automation.report.LatexTableWriter.writeAll(
+                List.of(new RunLoader.LoadedRun("limit-run", null, null, limitChaos, null)), outDir);
+        String tex = Files.readString(outDir.resolve("table_chaos_integrity.tex"), StandardCharsets.UTF_8);
+        assertTrue(tex.contains("2 (limit test)"), tex);
     }
 }

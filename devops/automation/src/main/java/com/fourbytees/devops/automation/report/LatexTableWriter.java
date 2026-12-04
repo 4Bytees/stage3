@@ -226,6 +226,9 @@ public final class LatexTableWriter {
             int stopped = c.get("stopped_nodes") instanceof Number n
                     ? n.intValue()
                     : (c.get("containers") instanceof List<?> l ? l.size() : 0);
+            int declaredTol = c.get("declared_tolerance_nodes") instanceof Number n ? n.intValue() : 1;
+            boolean limitTest = c.containsKey("limit_test") ? bool(c.get("limit_test")) : stopped > declaredTol;
+            String stoppedLabel = limitTest ? stopped + " (limit test)" : String.valueOf(stopped);
             List<Map<String, Object>> integrity = asMapList(c.get("integrity"));
             long lost = integrity.stream().filter(i -> bool(i.get("confirmed_lost"))).count();
             long pending = integrity.stream().filter(i -> bool(i.get("in_flight_or_pending"))).count();
@@ -238,7 +241,7 @@ public final class LatexTableWriter {
             for (String phase : List.of("warmup", "unavailable_window", "recovery")) {
                 Map<String, Object> av = byPhase.getOrDefault(phase, Map.of());
                 rows.add(List.of(
-                        run.runId(), design, String.valueOf(stopped), phase,
+                        run.runId(), design, stoppedLabel, phase,
                         String.valueOf(intVal(av.get("http_200"))),
                         String.valueOf(intVal(av.get("http_5xx_or_timeout"))),
                         String.valueOf(integrity.size()),

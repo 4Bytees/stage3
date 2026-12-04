@@ -127,9 +127,7 @@ final class SearchLoadRunner {
                 futures.add(pool.submit(() -> {
                     List<Map<String, Object>> own = new ArrayList<>();
                     while (System.nanoTime() < deadlineNanos) {
-                        long remainingMs = Math.max(100L, (deadlineNanos - System.nanoTime()) / 1_000_000L);
-                        Duration reqTimeout = Duration.ofMillis(Math.min(10_000L, remainingMs));
-                        DevopsHttp.Response resp = http.get(searchUrl, reqTimeout);
+                        DevopsHttp.Response resp = http.get(searchUrl, Duration.ofSeconds(10));
                         Map<String, Object> row = new LinkedHashMap<>();
                         if (recordMetadata) {
                             row.put("timestamp", RunArtifacts.utcNow());

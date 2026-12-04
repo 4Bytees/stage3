@@ -14,34 +14,49 @@ import java.util.Set;
 public final class ArgParser {
     private final Map<String, String> options;
     private final List<String> positionals;
+    private final boolean helpRequested;
 
-    private ArgParser(Map<String, String> options, List<String> positionals) {
+    private ArgParser(Map<String, String> options, List<String> positionals, boolean helpRequested) {
         this.options = options;
         this.positionals = positionals;
+        this.helpRequested = helpRequested;
     }
 
     public static ArgParser parse(String[] args, Set<String> booleanFlags) {
-        Map<String, String> opts = new LinkedHashMap<>();
-        List<String> pos = new ArrayList<>();
-        for (int i = 0; i < args.length; i++) {
-            String token = args[i];
-            if (token.startsWith("--")) {
-                String raw = token.substring(2);
-                int eq = raw.indexOf('=');
-                if (eq >= 0) {
-                    opts.put(raw.substring(0, eq), raw.substring(eq + 1));
-                } else if (booleanFlags.contains(raw)) {
-                    opts.put(raw, "true");
-                } else if (i + 1 < args.length) {
-                    opts.put(raw, args[++i]);
-                } else {
-                    throw new IllegalArgumentException("Missing value for option --" + raw);
+        if (args != null) {
+            for (String token : args) {
+                if ("--help".equals(token) || "-h".equals(token)) {
+                    return new ArgParser(Map.of(), List.of(), true);
                 }
-            } else {
-                pos.add(token);
             }
         }
-        return new ArgParser(opts, pos);
+        Map<String, String> opts = new LinkedHashMap<>();
+        List<String> pos = new ArrayList<>();
+        if (args != null) {
+            for (int i = 0; i < args.length; i++) {
+                String token = args[i];
+                if (token.startsWith("--")) {
+                    String raw = token.substring(2);
+                    int eq = raw.indexOf('=');
+                    if (eq >= 0) {
+                        opts.put(raw.substring(0, eq), raw.substring(eq + 1));
+                    } else if (booleanFlags.contains(raw)) {
+                        opts.put(raw, "true");
+                    } else if (i + 1 < args.length) {
+                        opts.put(raw, args[++i]);
+                    } else {
+                        throw new IllegalArgumentException("Missing value for option --" + raw);
+                    }
+                } else {
+                    pos.add(token);
+                }
+            }
+        }
+        return new ArgParser(opts, pos, false);
+    }
+
+    public boolean isHelpRequested() {
+        return helpRequested;
     }
 
     public boolean has(String key) {

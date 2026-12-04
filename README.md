@@ -36,8 +36,9 @@ mvn clean package
 
 ## Module layout
 
-- `common-api` — pure domain models, SPIs (`IndexBackend`, `SnapshotSupport`, `DocumentStore`),
-  parsers, `ApiErrors`, `DeadlineHttpClient`, and `StorageException` (zero Hazelcast/ActiveMQ deps).
+- `common-api` — pure domain models, SPIs (`IndexBackend`, `SnapshotSupport`,
+  `ClusterDiagnosticsSupport`, `DocumentStore`), parsers, `ApiErrors`, `DeadlineHttpClient`, and
+  `StorageException` (zero Hazelcast/ActiveMQ deps).
 - `common` — Hazelcast coordination (`coord.hz`) and ActiveMQ JMS (`jms`) infrastructure adapters.
 - `core-ingestion`, `core-indexing`, `core-search` — crawl, indexing, and search roles + HTTP handlers.
 - `index-backends/local-sqlite` — **Design A** (local SQLite + versioned snapshot publication/sync).
@@ -87,7 +88,7 @@ exposes only:
 | `GET /books/{id}` | Forwarded unchanged to a ready search worker |
 | `GET /search/filters` | Forwarded unchanged to a ready search worker |
 | `GET /gateway/health` | Served by Nginx; reports gateway liveness |
-| `/internal/*`, `/ingest*`, `/index*`, `/ready`, `/metrics` | Explicitly denied with `403`; never proxied |
+| `/internal*`, `/ingest*`, `/index*`, `/ready`, `/metrics` | Explicitly denied with `403`; never proxied |
 | Every other route | `404` |
 
 The gateway preserves `X-Worker-Id`, `X-Node-Host`, and `X-Served-Version` in forwarded
@@ -139,7 +140,9 @@ starting the cluster.
 ## Reproducible verification and experiments
 
 All Java DevOps commands write raw evidence exclusively under the canonical git-ignored path
-`results/runs/<run_id>/`.
+`results/runs/<run_id>/`, and every subcommand accepts `--help` (or `-h`) to print its full option
+list. Multi-line examples below use POSIX `\` continuation; on Windows PowerShell, pass the
+arguments on a single line (or use PowerShell's backtick `` ` ``).
 
 ### (a) Local E2E smoke test and Maven integration profile
 
@@ -225,15 +228,19 @@ java -jar devops/automation/target/devops-automation.jar chaos \
   --ingest-url http://192.168.1.101:7080 \
   --index-url http://192.168.1.102:7081 \
   --containers stage3-worker-2,stage3-worker-3 \
+  --declared-tolerance-nodes 1 \
   --ready-urls http://192.168.1.103:7082,http://192.168.1.104:7083 \
   --warmup-seconds 10 --failure-seconds 20 --recovery-seconds 25 \
   --confirm-disruption
 ```
 
-Pass 1, 2, or 3 comma-separated container names. Containers are stopped and restarted **in
-parallel** via `CompletableFuture`, cluster diagnostics are captured before/during/after, resource
-telemetry runs concurrently, and availability phases (`chaos-availability.csv`) are reported
-strictly separately from post-recovery integrity reconciliation (`chaos-integrity.csv`).
+Pass 1, 2, or 3 comma-separated container names. Stopping more containers than
+`--declared-tolerance-nodes` (default `1`, matching `HZ_INDEX_BACKUP_COUNT=1`) is explicitly
+labelled as a **limit test** (`limit_test: true` in `chaos.json` and `2 (limit test)` in
+`table_chaos_integrity.tex`). Containers are stopped and restarted **in parallel** via
+`CompletableFuture`, cluster diagnostics are captured before/during/after, resource telemetry runs
+concurrently, and availability phases (`chaos-availability.csv`) are reported strictly separately
+from post-recovery integrity reconciliation (`chaos-integrity.csv`).
 
 ### (f) Pure-Java report figures and LaTeX tables
 

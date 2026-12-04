@@ -36,6 +36,35 @@ public final class BenchmarkCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-automation.jar benchmark [options]");
+            System.out.println("Required:");
+            System.out.println("  --design <design-a|design-b>");
+            System.out.println("  --scaling-configuration <baseline-2n|3n|4n|process-scaling>");
+            System.out.println("  --ingest-url <url>             Crawl worker base URL");
+            System.out.println("  --index-url <url>              Index worker base URL");
+            System.out.println("  --gateway-url <url>            Public Nginx gateway base URL");
+            System.out.println("Optional:");
+            System.out.println("  --batch-sizes <csv>            Cumulative corpus growth tiers (default: 25,100,250,500)");
+            System.out.println("  --incremental-batch-size <n>   Fixed incremental update batch per tier (default: 20)");
+            System.out.println("  --freshness-probes <n>         Per-document freshness probe count (default: 5)");
+            System.out.println("  --book-id-start <n>            Starting deterministic book ID (default: 100000)");
+            System.out.println("  --words-per-book <n>           Words per synthetic book (default: 400)");
+            System.out.println("  --vocab-size <n>               Vocabulary size (default: 2000)");
+            System.out.println("  --seed <long>                  Deterministic PRNG seed (default: 42)");
+            System.out.println("  --concurrency <csv>            Search client concurrency levels (default: 1,8,16)");
+            System.out.println("  --warmup-seconds <n>           Concurrent time-based warm-up seconds (default: 10)");
+            System.out.println("  --duration-seconds <n>         Sustained search window duration seconds (default: 60)");
+            System.out.println("  --repetitions <n>              Repetitions per concurrency level for 95% CI (default: 3)");
+            System.out.println("  --search-query <term>          Query term for load windows (default: commonterm)");
+            System.out.println("  --freshness-timeout-seconds <n> Max freshness wait per probe (default: 120)");
+            System.out.println("  --containers <csv>             Local Docker container names for resource sampling");
+            System.out.println("  --remote-docker-urls <csv>     Optional remote Docker Engine HTTP URLs");
+            System.out.println("  --resource-interval-ms <ms>    Resource polling interval in ms (default: 1000)");
+            System.out.println("  --run-id <id>                  Run identifier (default: UTC timestamp)");
+            System.out.println("  --runs-dir <path>              Output root directory (default: results/runs)");
+            return 0;
+        }
         String ingestUrl = DevopsHttp.stripTrailingSlash(parser.require("ingest-url"));
         String indexUrl = DevopsHttp.stripTrailingSlash(parser.require("index-url"));
         String gatewayUrl = DevopsHttp.stripTrailingSlash(parser.require("gateway-url"));
@@ -187,6 +216,9 @@ public final class BenchmarkCommand {
                 freshnessRows.add(fRow);
                 totalBooksInIndex++;
             }
+
+            // Ensure Nginx/Consul gateway has converged before equivalence verification & timed search windows
+            http.waitForGatewaySearch(gatewayUrl, searchQuery, Duration.ofSeconds(20), 1_000L);
 
             // Verify search equivalence before timed load windows (Priority 2)
             equivalenceCheck = verifySearchEquivalence(http, gatewayUrl, searchQuery, bookIdStart, freshnessCursor - 1);

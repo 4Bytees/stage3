@@ -23,6 +23,15 @@ public final class SeedCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of());
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-automation.jar seed --nodes <url1,url2,...> [options]");
+            System.out.println("Options:");
+            System.out.println("  --nodes <u1,u2,...>      Comma-separated crawl worker URLs (round-robin)");
+            System.out.println("  --file <path>            File with one book ID per line (default: seed/book_ids.txt)");
+            System.out.println("  --retries <int>          Max retry attempts per book (default: 3)");
+            System.out.println("  --timeout-seconds <int>  Per-request HTTP timeout in seconds (default: 15)");
+            return 0;
+        }
         Path file = Path.of(parser.get("file", "seed/book_ids.txt"));
         List<String> nodes = parser.getCsvList("nodes", "");
         if (nodes.isEmpty()) {

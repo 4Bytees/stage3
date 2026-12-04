@@ -46,7 +46,7 @@ A single `worker.jar` runs crawler, indexer, and search roles. Role selection is
 |---|---|---|
 | `POST /ingest/{id}` | crawl | `202` queued / `200` downloaded & published (`published: true`); `503` with `status: "publish_pending"` and `published: false` if stored while broker unavailable; `400` invalid ID; `503` role disabled or storage error |
 | `GET /ingest/status/{id}`, `/ingest/list`, `/ingest/tasks` | crawl | Document (`status` + `published`) and crawl queue status |
-| `GET /search?q=`, `/search/filters`, `/books/{id}` | search | Search (literal author matching, exact `total` even when `offset >= total`), facets, and book lookup |
+| `GET /search?q=`, `/search/filters`, `/books/{id}` | search | Search (Unicode `Locale.ROOT` literal author matching, exact `total` even when `offset >= total` or `limit == 0`), facets, and book lookup (`400` on invalid or non-positive ID) |
 | `POST /internal/index/update/{id}`, `POST /internal/index/rebuild`, `GET /internal/index/status` | index | Internal indexing operations with sanitized `500`/`503` error contracts |
 | `GET /internal/snapshot/{version}` | all (Design A) | Streams versioned SQLite snapshot file |
 | `GET /health` | all | Liveness only |
@@ -62,7 +62,7 @@ All worker responses include `X-Worker-Id` and `X-Node-Host`. Search and index r
 `X-Served-Version`. All storage failures raise `StorageException` and map to sanitized JSON `503`
 (`500` for unexpected errors, never leaking internal exception text). The public Nginx gateway
 exposes only `GET /search`, `GET /books/{id}`, `GET /search/filters`, and `GET /gateway/health`;
-`/internal/*`, `/ingest*`, `/index*`, `/ready`, and `/metrics` return `403`. See
+`/internal*`, `/ingest*`, `/index*`, `/ready`, and `/metrics` return `403`. See
 [the gateway contract](../deploy/gateway/README.md).
 
 ## Coordination model
@@ -79,8 +79,10 @@ exposes only `GET /search`, `GET /books/{id}`, `GET /search/filters`, and `GET /
 
 ## Design A and Design B
 
-The `IndexBackendFactory` SPI is loaded through `ServiceLoader`, and Design A snapshot lifecycle
-wiring is decoupled behind the `SnapshotSupport` SPI (`SqliteSnapshotBootstrapper`). Design A gives
+The `IndexBackendFactory` SPI is loaded through `ServiceLoader`, Design A snapshot lifecycle wiring
+is decoupled behind `SnapshotSupport` (`SqliteSnapshotBootstrapper`), and Design B cluster/partition
+diagnostics are decoupled behind `ClusterDiagnosticsSupport` (`HazelcastIndexDiagnostics`), leaving
+`worker` completely free of concrete index-backend imports. Design A gives
 each node a local SQLite copy; indexers publish versioned snapshots and search workers download
 (via `DeadlineHttpClient` with full-body cancellation), verify SHA-256, and apply them atomically.
 Design B stores postings, books, book-term relationships, and facets in partitioned Hazelcast

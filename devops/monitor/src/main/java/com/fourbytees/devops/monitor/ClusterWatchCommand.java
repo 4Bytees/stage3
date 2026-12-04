@@ -15,6 +15,15 @@ public final class ClusterWatchCommand {
 
     public static int run(String[] args) throws Exception {
         ArgParser parser = ArgParser.parse(args, Set.of("once"));
+        if (parser.isHelpRequested()) {
+            System.out.println("Usage: java -jar devops-monitor.jar cluster-watch --workers <url1,url2,...> [options]");
+            System.out.println("Options:");
+            System.out.println("  --workers <u1,u2,...>   Comma-separated worker base URLs");
+            System.out.println("  --once                  Run a single polling iteration");
+            System.out.println("  --iterations <int>      Number of polling iterations (default: 1)");
+            System.out.println("  --interval-ms <long>    Delay between iterations in ms (default: 2000)");
+            return 0;
+        }
         List<String> workers = parser.getCsvList("workers", "");
         if (workers.isEmpty()) {
             workers = parser.positionals();
