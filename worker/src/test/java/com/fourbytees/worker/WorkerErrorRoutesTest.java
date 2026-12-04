@@ -166,10 +166,13 @@ class WorkerErrorRoutesTest {
             assertTrue(snap.body().contains("Internal server error"));
             assertFalse(snap.body().contains("dir-as-snapshot"));
 
-            // /internal/diagnostics/cluster on non-Hazelcast backend -> 404 JSON
+            // /internal/diagnostics/cluster on non-Hazelcast backend -> coherent 200 JSON (Design A parity)
             HttpResponse<String> diag = get(port, "/internal/diagnostics/cluster");
-            assertEquals(404, diag.statusCode(), diag.body());
+            assertEquals(200, diag.statusCode(), diag.body());
             assertTrue(diag.headers().firstValue("Content-Type").orElse("").contains("application/json"));
+            assertTrue(diag.body().contains("\"indexBackend\":\"failing-backend\""));
+            assertTrue(diag.body().contains("\"partition_count\":0"));
+            assertTrue(diag.body().contains("\"crawl_queue\""));
         } finally {
             app.stop();
             rebuilder.shutdown();

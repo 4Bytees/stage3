@@ -19,6 +19,7 @@ services:
       dockerfile: worker/Dockerfile
     depends_on:
       - activemq
+      - consul
     environment:
       NODE_ID: ${NODE_ID:?Set NODE_ID in the node1 env file}
       WORKER_ID: ${WORKER_ID:?Set WORKER_ID in the node1 env file}
@@ -52,7 +53,7 @@ services:
     depends_on:
       - consul
     environment:
-      CONSUL_ADDR: "consul:8500"
+      CONSUL_HTTP_ADDR: "consul:8500"
     ports:
       - "7000:80"
 

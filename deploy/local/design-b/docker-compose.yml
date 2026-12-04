@@ -6,9 +6,11 @@ x-worker: &worker
   build:
     context: ../../..
     dockerfile: worker/Dockerfile
-  depends_on: [activemq]
+  depends_on: [activemq, consul]
   environment: &env
     ACTIVEMQ_URL: tcp://activemq:61616
+    JMS_SEND_TIMEOUT_MS: "5000"
+    JMS_CLOSE_TIMEOUT_MS: "3000"
     HZ_CLUSTER_NAME: stage3-design-b
     HZ_MEMBERS: w1:5701,w2:5701,w3:5701,w4:5701
     HZ_BACKUP_COUNT: "1"
@@ -17,10 +19,9 @@ x-worker: &worker
     DOCUMENT_STORE: hazelcast
     INDEX_BACKEND: hazelcast
     GUTENBERG_URL_TEMPLATE: "${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}"
-    READY_STRICT: "true"
     READY_VERSION_TOLERANCE: "0"
     TRACE_SEARCH: "true"
-    JVM_MAX_HEAP: 512m
+    JAVA_TOOL_OPTIONS: "-Dfile.encoding=UTF-8 -Xmx512m"
     CONSUL_ENABLED: "true"
     CONSUL_HOST: consul
     CONSUL_PORT: "8500"
@@ -29,7 +30,7 @@ services:
   consul:
     image: hashicorp/consul:1.17.3
     command: ["agent", "-dev", "-client=0.0.0.0", "-ui"]
-    expose: ["8500"]
+    ports: ["8500:8500"]
 
   gateway:
     build:
@@ -37,7 +38,7 @@ services:
       dockerfile: deploy/gateway/Dockerfile
     depends_on: [consul, w3, w4]
     environment:
-      CONSUL_ADDR: consul:8500
+      CONSUL_HTTP_ADDR: consul:8500
     ports: ["7000:80"]
 
   activemq:
@@ -47,25 +48,25 @@ services:
   w1:
     <<: *worker
     hostname: w1
-    expose: ["7000"]
+    ports: ["7001:7000"]
     environment: {<<: *env, NODE_ID: w1, WORKER_ID: worker-w1, NODE_HOST: w1, ADVERTISE_HOST: w1, ADVERTISE_PORT: "7000", ROLES: "crawl,index"}
     volumes: ["w1_data:/data"]
   w2:
     <<: *worker
     hostname: w2
-    expose: ["7000"]
+    ports: ["7002:7000"]
     environment: {<<: *env, NODE_ID: w2, WORKER_ID: worker-w2, NODE_HOST: w2, ADVERTISE_HOST: w2, ADVERTISE_PORT: "7000", ROLES: "crawl,index"}
     volumes: ["w2_data:/data"]
   w3:
     <<: *worker
     hostname: w3
-    expose: ["7000"]
+    ports: ["7003:7000"]
     environment: {<<: *env, NODE_ID: w3, WORKER_ID: worker-w3, NODE_HOST: w3, ADVERTISE_HOST: w3, ADVERTISE_PORT: "7000", ROLES: "search"}
     volumes: ["w3_data:/data"]
   w4:
     <<: *worker
     hostname: w4
-    expose: ["7000"]
+    ports: ["7004:7000"]
     environment: {<<: *env, NODE_ID: w4, WORKER_ID: worker-w4, NODE_HOST: w4, ADVERTISE_HOST: w4, ADVERTISE_PORT: "7000", ROLES: "search"}
     volumes: ["w4_data:/data"]
 

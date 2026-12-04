@@ -89,14 +89,30 @@ final class DiagnosticsRoutes {
     }
 
     private void clusterDiagnostics(Context ctx) {
-        if (hzDiagnostics == null) {
-            http.json(ctx, 404, Map.of(
-                    "error", "Cluster diagnostics are not supported by active index backend",
-                    "indexBackend", backend.name()));
-            return;
-        }
         try {
-            Map<String, Object> topology = new LinkedHashMap<>(hzDiagnostics.clusterTopologySnapshot());
+            Map<String, Object> topology = new LinkedHashMap<>();
+            topology.put("indexBackend", backend.name());
+            if (hzDiagnostics != null) {
+                topology.putAll(hzDiagnostics.clusterTopologySnapshot());
+            } else {
+                ClusterInfo info = coordination.clusterInfo();
+                List<Map<String, Object>> members = new ArrayList<>();
+                for (ClusterInfo.Member member : info.members()) {
+                    Map<String, Object> details = new LinkedHashMap<>();
+                    details.put("uuid", member.nodeId());
+                    details.put("address", member.address());
+                    details.put("local", member.local());
+                    details.put("partition_count", 0);
+                    details.put("backup_count", 0);
+                    members.add(details);
+                }
+                topology.put("members", members);
+                topology.put("partition_count", 0);
+                topology.put("backup_count", 0);
+                topology.put("configured_backup_count", 0);
+                topology.put("cp_member_count", 0);
+                topology.put("configured_cp_member_count", 0);
+            }
             topology.put("clusterName", coordination.clusterInfo().clusterName());
             topology.put("worker_id", http.workerId());
             topology.put("node_host", http.nodeHost());
