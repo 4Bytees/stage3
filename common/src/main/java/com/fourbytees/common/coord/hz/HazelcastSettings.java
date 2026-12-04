@@ -21,6 +21,9 @@ public record HazelcastSettings(
         int ledgerMaxEntries) {
 
     public HazelcastSettings {
+        if (backupCount < 0 || backupCount > 6) {
+            throw new IllegalArgumentException("HZ_BACKUP_COUNT must be between 0 and 6, got: " + backupCount);
+        }
         if (cpMemberCount < 0 || (cpMemberCount > 0 && (cpMemberCount < 3 || cpMemberCount % 2 == 0))) {
             throw new IllegalArgumentException("HZ_CP_MEMBER_COUNT must be 0 or an odd integer >= 3");
         }

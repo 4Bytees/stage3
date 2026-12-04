@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -117,7 +118,7 @@ public class RoleManager {
     public static Set<String> parse(String csv) {
         Set<String> out = new LinkedHashSet<>();
         for (String part : csv.split(",")) {
-            String role = part.trim().toLowerCase();
+            String role = part.trim().toLowerCase(Locale.ROOT);
             if (!role.isEmpty()) out.add(role);
         }
         return out;

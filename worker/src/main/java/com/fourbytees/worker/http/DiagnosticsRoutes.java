@@ -3,10 +3,10 @@ package com.fourbytees.worker.http;
 import com.fourbytees.common.http.ApiErrors;
 import com.fourbytees.common.model.LedgerEntry;
 import com.fourbytees.common.node.TaskLedger;
+import com.fourbytees.common.spi.ClusterDiagnosticsSupport;
 import com.fourbytees.common.spi.ClusterInfo;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.IndexBackend;
-import com.fourbytees.index.hazelcast.HazelcastIndexDiagnostics;
 import com.fourbytees.ingestion.queue.CrawlTaskQueue;
 import com.fourbytees.worker.role.RoleManager;
 import io.javalin.Javalin;
@@ -33,17 +33,17 @@ final class DiagnosticsRoutes {
     private final TaskLedger ledger;
     private final CrawlTaskQueue queue;
     private final IndexBackend backend;
-    private final HazelcastIndexDiagnostics hzDiagnostics;
+    private final ClusterDiagnosticsSupport clusterDiagnostics;
     private final WorkerHttpSupport http;
 
     DiagnosticsRoutes(Coordination coordination, RoleManager roles, TaskLedger ledger, CrawlTaskQueue queue,
-                      IndexBackend backend, HazelcastIndexDiagnostics hzDiagnostics, WorkerHttpSupport http) {
+                      IndexBackend backend, ClusterDiagnosticsSupport clusterDiagnostics, WorkerHttpSupport http) {
         this.coordination = coordination;
         this.roles = roles;
         this.ledger = ledger;
         this.queue = queue;
         this.backend = backend;
-        this.hzDiagnostics = hzDiagnostics;
+        this.clusterDiagnostics = clusterDiagnostics;
         this.http = http;
     }
 
@@ -71,29 +71,29 @@ final class DiagnosticsRoutes {
             members.add(m);
         }
         body.put("members", members);
-        if (hzDiagnostics != null) {
-            body.put("indexBackupCount", hzDiagnostics.backupCount());
-            body.put("indexPartitionsByMember", hzDiagnostics.primaryPartitionsByMember());
+        if (clusterDiagnostics != null) {
+            body.put("indexBackupCount", clusterDiagnostics.backupCount());
+            body.put("indexPartitionsByMember", clusterDiagnostics.primaryPartitionsByMember());
         }
         return body;
     }
 
     private void indexPartitions(Context ctx) {
-        if (hzDiagnostics == null) {
+        if (clusterDiagnostics == null) {
             http.json(ctx, 404, Map.of(
                     "error", "Distributed partition diagnostics are not supported by active index backend",
                     "indexBackend", backend.name()));
             return;
         }
-        http.json(ctx, 200, hzDiagnostics.snapshot());
+        http.json(ctx, 200, clusterDiagnostics.snapshot());
     }
 
     private void clusterDiagnostics(Context ctx) {
         try {
             Map<String, Object> topology = new LinkedHashMap<>();
             topology.put("indexBackend", backend.name());
-            if (hzDiagnostics != null) {
-                topology.putAll(hzDiagnostics.clusterTopologySnapshot());
+            if (clusterDiagnostics != null) {
+                topology.putAll(clusterDiagnostics.clusterTopologySnapshot());
             } else {
                 ClusterInfo info = coordination.clusterInfo();
                 List<Map<String, Object>> members = new ArrayList<>();

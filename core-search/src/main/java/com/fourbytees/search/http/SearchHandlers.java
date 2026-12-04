@@ -141,6 +141,10 @@ public class SearchHandlers {
             badRequest(ctx, "Invalid book ID format.");
             return;
         }
+        if (bookId <= 0) {
+            badRequest(ctx, "Invalid book ID format.");
+            return;
+        }
         try {
             Optional<Book> book = backend.get().getBookById(bookId);
             if (book.isPresent()) {

@@ -47,6 +47,9 @@ public final class HazelcastSearchBackend implements SearchBackend {
     @Override
     public SearchResult search(String rawQuery, String authorFilter, String languageFilter,
                                Integer yearFilter, int offset, int limit) {
+        if (closed || !hazelcast.getLifecycleService().isRunning()) {
+            throw new StorageException("Hazelcast search backend is not active");
+        }
         Optional<String> normalized = BodyTokenizer.normalizeQueryTerm(rawQuery);
         if (normalized.isEmpty()) {
             return new SearchResult(Collections.emptyList(), 0);
@@ -55,34 +58,40 @@ public final class HazelcastSearchBackend implements SearchBackend {
 
         TermPostings postings = null;
         Map<Integer, StoredBook> candidateBooks = Collections.emptyMap();
-        for (int attempt = 0; attempt < 2; attempt++) {
-            long gen = store.activeGeneration();
-            IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long gen = store.activeGeneration();
+                IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
 
-            Partition partition = hazelcast.getPartitionService().getPartition(term);
-            Member owner = partition != null ? partition.getOwner() : null;
-            boolean localPartition = owner != null && owner.localMember();
+                Partition partition = hazelcast.getPartitionService().getPartition(term);
+                Member owner = partition != null ? partition.getOwner() : null;
+                boolean localPartition = owner != null && owner.localMember();
 
-            long t0 = System.nanoTime();
-            postings = postingsMap.get(term);
-            long lookupLatencyNs = System.nanoTime() - t0;
-            if (attempt == 0) {
-                diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
-            }
+                long t0 = System.nanoTime();
+                postings = postingsMap.get(term);
+                long lookupLatencyNs = System.nanoTime() - t0;
+                if (attempt == 0) {
+                    diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
+                }
 
-            if (postings == null || postings.isEmpty()) {
-                if (attempt == 0 && store.activeGeneration() != gen) {
+                if (postings == null || postings.isEmpty()) {
+                    if (attempt == 0 && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    return new SearchResult(Collections.emptyList(), 0);
+                }
+
+                Set<Integer> candidateIds = postings.bookIds();
+                candidateBooks = store.booksMap(gen).getAll(candidateIds);
+                if (candidateBooks.size() < candidateIds.size() && attempt == 0 && store.activeGeneration() != gen) {
                     continue;
                 }
-                return new SearchResult(Collections.emptyList(), 0);
+                break;
             }
-
-            Set<Integer> candidateIds = postings.bookIds();
-            candidateBooks = store.booksMap(gen).getAll(candidateIds);
-            if (candidateBooks.size() < candidateIds.size() && attempt == 0 && store.activeGeneration() != gen) {
-                continue;
-            }
-            break;
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast search query failed", e);
         }
         if (postings == null || postings.isEmpty() || candidateBooks.isEmpty()) {
             return new SearchResult(Collections.emptyList(), 0);
@@ -144,34 +153,61 @@ public final class HazelcastSearchBackend implements SearchBackend {
 
     @Override
     public Optional<Book> getBookById(int bookId) {
-        StoredBook stored = store.booksMap(store.activeGeneration()).get(bookId);
-        return stored == null ? Optional.empty() : Optional.of(stored.toBook());
+        if (closed || !hazelcast.getLifecycleService().isRunning()) {
+            throw new StorageException("Hazelcast search backend is not active");
+        }
+        try {
+            StoredBook stored = store.booksMap(store.activeGeneration()).get(bookId);
+            return stored == null ? Optional.empty() : Optional.of(stored.toBook());
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast getBookById failed", e);
+        }
     }
 
     @Override
     public List<String> availableLanguages() {
-        Set<String> keys = store.languagesMap(store.activeGeneration()).keySet();
-        List<String> out = new ArrayList<>(keys.size());
-        for (String lang : keys) {
-            if (lang != null && !lang.isEmpty()) {
-                out.add(lang);
-            }
+        if (closed || !hazelcast.getLifecycleService().isRunning()) {
+            throw new StorageException("Hazelcast search backend is not active");
         }
-        Collections.sort(out);
-        return out;
+        try {
+            Set<String> keys = store.languagesMap(store.activeGeneration()).keySet();
+            List<String> out = new ArrayList<>(keys.size());
+            for (String lang : keys) {
+                if (lang != null && !lang.isEmpty()) {
+                    out.add(lang);
+                }
+            }
+            Collections.sort(out);
+            return out;
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast availableLanguages failed", e);
+        }
     }
 
     @Override
     public List<Integer> availableYears() {
-        Set<Integer> keys = store.yearsMap(store.activeGeneration()).keySet();
-        List<Integer> out = new ArrayList<>(keys.size());
-        for (Integer year : keys) {
-            if (year != null && year > 0) {
-                out.add(year);
-            }
+        if (closed || !hazelcast.getLifecycleService().isRunning()) {
+            throw new StorageException("Hazelcast search backend is not active");
         }
-        Collections.sort(out);
-        return out;
+        try {
+            Set<Integer> keys = store.yearsMap(store.activeGeneration()).keySet();
+            List<Integer> out = new ArrayList<>(keys.size());
+            for (Integer year : keys) {
+                if (year != null && year > 0) {
+                    out.add(year);
+                }
+            }
+            Collections.sort(out);
+            return out;
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast availableYears failed", e);
+        }
     }
 
     @Override

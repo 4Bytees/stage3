@@ -42,6 +42,10 @@ final class SnapshotRoutes {
             http.json(ctx, 400, ApiErrors.badRequest("Invalid snapshot version"));
             return;
         }
+        if (version < 0) {
+            http.json(ctx, 400, ApiErrors.badRequest("Snapshot version must be non-negative"));
+            return;
+        }
         Optional<Path> snap = snapshotSupport.findSnapshot(version);
         if (snap.isEmpty()) {
             http.json(ctx, 404, ApiErrors.notFound("Snapshot not found for version " + version));

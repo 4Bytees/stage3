@@ -1,5 +1,6 @@
 package com.fourbytees.index.hazelcast;
 
+import com.fourbytees.common.spi.ClusterDiagnosticsSupport;
 import com.fourbytees.common.spi.Coordination;
 import com.hazelcast.core.HazelcastInstance;
 import org.slf4j.Logger;
@@ -15,7 +16,7 @@ import java.util.Map;
  * {@link HazelcastMetricsRegistry}, {@link HazelcastPartitionListener},
  * {@link HazelcastReadinessEvaluator}, and {@link HazelcastTopologyInspector}.
  */
-public final class HazelcastIndexDiagnostics {
+public final class HazelcastIndexDiagnostics implements ClusterDiagnosticsSupport {
     private static final Logger log = LoggerFactory.getLogger(HazelcastIndexDiagnostics.class);
 
     public record ReadinessReport(
@@ -82,14 +83,33 @@ public final class HazelcastIndexDiagnostics {
         return readinessEvaluator.evaluate();
     }
 
+    @Override
+    public ReadinessStatus checkReadinessStatus() {
+        ReadinessReport pr = checkReadiness();
+        return new ReadinessStatus(
+                pr.ready(),
+                pr.hazelcastRunning(),
+                pr.partitionTableInitialized(),
+                pr.localMemberSafe(),
+                pr.clusterSafe(),
+                pr.localPartitions(),
+                pr.totalPartitions(),
+                pr.partitionLostCount(),
+                pr.reasons()
+        );
+    }
+
+    @Override
     public Map<String, Integer> primaryPartitionsByMember() {
         return topologyInspector.primaryPartitionsByMember();
     }
 
+    @Override
     public Map<String, Object> clusterTopologySnapshot() {
         return topologyInspector.clusterTopologySnapshot();
     }
 
+    @Override
     public Map<String, Object> snapshot() {
         ReadinessReport readiness = checkReadiness();
         Map<String, Integer> byMember = primaryPartitionsByMember();

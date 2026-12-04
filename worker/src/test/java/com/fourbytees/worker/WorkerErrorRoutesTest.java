@@ -160,6 +160,14 @@ class WorkerErrorRoutesTest {
             assertTrue(search.body().contains("Service Unavailable"));
             assertFalse(search.body().contains("secret-index-storage-error"));
 
+            // /internal/snapshot/-1 -> 400 Bad Request
+            HttpResponse<String> negSnap = get(port, "/internal/snapshot/-1");
+            assertEquals(400, negSnap.statusCode(), negSnap.body());
+
+            // /books/-5 -> 400 Bad Request
+            HttpResponse<String> negBook = get(port, "/books/-5");
+            assertEquals(400, negBook.statusCode(), negBook.body());
+
             // /internal/snapshot/1 failing IO -> 500 sanitized JSON (no path/exception leak)
             HttpResponse<String> snap = get(port, "/internal/snapshot/1");
             assertEquals(500, snap.statusCode(), snap.body());

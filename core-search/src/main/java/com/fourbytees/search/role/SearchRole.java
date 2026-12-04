@@ -64,12 +64,17 @@ public class SearchRole implements Role {
         while (running.get()) {
             try {
                 syncTask.run();
+            } catch (RuntimeException e) {
+                log.warn("Snapshot sync loop error: {}", e.toString());
+            }
+            if (!running.get()) {
+                return;
+            }
+            try {
                 Thread.sleep(syncIntervalMs);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
-            } catch (RuntimeException e) {
-                log.warn("Snapshot sync loop error: {}", e.toString());
             }
         }
     }

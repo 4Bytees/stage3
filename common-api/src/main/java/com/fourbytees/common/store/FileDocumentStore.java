@@ -5,6 +5,7 @@ import com.fourbytees.common.model.DocumentRecord;
 import com.fourbytees.common.spi.DocumentStore;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -26,6 +27,7 @@ public class FileDocumentStore implements DocumentStore {
 
     @Override
     public synchronized boolean saveIfAbsent(int bookId, String header, String body, String storedBy) throws IOException {
+        validateBookId(bookId);
         if (exists(bookId)) {
             return false;
         }
@@ -41,18 +43,24 @@ public class FileDocumentStore implements DocumentStore {
 
         Files.writeString(headerFile, header, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         Files.writeString(tempFile, body, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        Files.move(tempFile, bodyFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.move(tempFile, bodyFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException atomicUnsupported) {
+            Files.move(tempFile, bodyFile, StandardCopyOption.REPLACE_EXISTING);
+        }
         Files.writeString(doneFile, "READY", StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         return true;
     }
 
     @Override
     public boolean exists(int bookId) {
+        validateBookId(bookId);
         return findDirectory(bookId) != null;
     }
 
     @Override
     public Optional<DocumentRecord> get(int bookId) {
+        validateBookId(bookId);
         Path dir = findDirectory(bookId);
         if (dir == null) {
             return Optional.empty();
@@ -77,7 +85,15 @@ public class FileDocumentStore implements DocumentStore {
         try (Stream<Path> stream = Files.walk(baseDir, 4)) {
             stream.map(p -> p.getFileName().toString())
                     .filter(name -> name.endsWith(".done"))
-                    .forEach(name -> ids.add(Integer.parseInt(name.substring(0, name.length() - ".done".length()))));
+                    .forEach(name -> {
+                        String raw = name.substring(0, name.length() - ".done".length());
+                        try {
+                            int id = Integer.parseInt(raw);
+                            if (id > 0) ids.add(id);
+                        } catch (NumberFormatException ignored) {
+                            // Ignore stray non-book .done files in the directory tree
+                        }
+                    });
         } catch (IOException e) {
             throw new StorageException("Failed to list documents under " + baseDir, e);
         }
@@ -87,12 +103,14 @@ public class FileDocumentStore implements DocumentStore {
 
     @Override
     public boolean isPublished(int bookId) {
+        validateBookId(bookId);
         Path dir = findDirectory(bookId);
         return dir != null && Files.exists(dir.resolve(bookId + ".published"));
     }
 
     @Override
     public void markPublished(int bookId) {
+        validateBookId(bookId);
         Path dir = findDirectory(bookId);
         if (dir == null) {
             return;
@@ -119,6 +137,12 @@ public class FileDocumentStore implements DocumentStore {
     @Override
     public String describe() {
         return "file:" + baseDir + " (single host / shared mount only, no replication)";
+    }
+
+    private static void validateBookId(int bookId) {
+        if (bookId <= 0) {
+            throw new IllegalArgumentException("bookId must be positive, got: " + bookId);
+        }
     }
 
     private Path findDirectory(int bookId) {

@@ -58,6 +58,12 @@ class IndexHandlersTest {
 
         Javalin app = startApp(new IndexHandlers(storageFailOrch, () -> failingStorageWriter, storageFailRebuilder, () -> true));
         try {
+            // Invalid / non-positive book ID -> 400
+            HttpResponse<String> zeroId = post(app.port(), "/internal/index/update/0");
+            assertEquals(400, zeroId.statusCode(), zeroId.body());
+            HttpResponse<String> negativeId = post(app.port(), "/internal/index/update/-3");
+            assertEquals(400, negativeId.statusCode(), negativeId.body());
+
             // Missing doc -> 404
             HttpResponse<String> notFound = post(app.port(), "/internal/index/update/999");
             assertEquals(404, notFound.statusCode(), notFound.body());

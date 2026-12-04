@@ -52,6 +52,10 @@ public class IndexHandlers {
             json(ctx, 400, ApiErrors.badRequest("Invalid book ID"));
             return;
         }
+        if (bookId <= 0) {
+            json(ctx, 400, ApiErrors.badRequest("Invalid book ID"));
+            return;
+        }
         try {
             boolean updated = orchestrator.indexBook(bookId, true);
             if (updated) {

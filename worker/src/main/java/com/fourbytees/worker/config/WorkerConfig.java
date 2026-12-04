@@ -3,6 +3,7 @@ package com.fourbytees.worker.config;
 import com.fourbytees.common.config.Env;
 
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 
 public class WorkerConfig {
@@ -111,7 +112,7 @@ public class WorkerConfig {
         Set<String> roles = new LinkedHashSet<>();
         if (raw != null) {
             for (String part : raw.split(",")) {
-                String role = part.trim().toLowerCase();
+                String role = part.trim().toLowerCase(Locale.ROOT);
                 if (role.isEmpty()) continue;
                 if (!KNOWN_ROLES.contains(role)) {
                     throw new IllegalArgumentException("Unknown role '" + role + "'. Valid roles: " + KNOWN_ROLES);

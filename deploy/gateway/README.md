@@ -22,7 +22,7 @@ Nginx configuration valid while preventing unready routing.
 | `GET /books/{id}` | Forwarded to a ready `search-worker` |
 | `GET /search/filters` | Forwarded to a ready `search-worker` |
 | `GET /gateway/health` | Served directly by Nginx (`200 ok`) |
-| `/internal/*`, `/ingest*`, `/index*`, `/ready`, `/metrics` | Explicitly denied (`403`); never proxied |
+| `/internal*`, `/ingest*`, `/index*`, `/ready`, `/metrics` | Explicitly denied (`403`); never proxied |
 | Any other route | `404` |
 
 The worker response headers `X-Worker-Id`, `X-Node-Host`, and `X-Served-Version` are preserved

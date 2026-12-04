@@ -191,6 +191,14 @@ public final class WorkerApp {
     }
 
     public void stop() {
+        if (consulRegistered) {
+            try {
+                consulRegistrar.deregister();
+            } catch (RuntimeException e) {
+                log.warn("Could not deregister worker {} from Consul: {}", effectiveWorkerId(), e.toString());
+            }
+            consulRegistered = false;
+        }
         try {
             roles.stopAll();
         } catch (RuntimeException e) {
@@ -203,14 +211,6 @@ public final class WorkerApp {
         rebuilder.shutdown();
         backend.close();
         jms.close();
-        if (consulRegistered) {
-            try {
-                consulRegistrar.deregister();
-            } catch (RuntimeException e) {
-                log.warn("Could not deregister worker {} from Consul: {}", effectiveWorkerId(), e.toString());
-            }
-            consulRegistered = false;
-        }
     }
 
     private String effectiveWorkerId() {

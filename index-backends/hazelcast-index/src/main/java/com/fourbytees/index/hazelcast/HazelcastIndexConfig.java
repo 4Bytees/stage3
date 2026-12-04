@@ -23,8 +23,8 @@ public record HazelcastIndexConfig(
         } else {
             mapPrefix = mapPrefix.trim();
         }
-        if (backupCount < 1) {
-            throw new IllegalArgumentException("HZ_INDEX_BACKUP_COUNT must be >= 1 for fault tolerance, got: " + backupCount);
+        if (backupCount < 1 || backupCount > 6) {
+            throw new IllegalArgumentException("HZ_INDEX_BACKUP_COUNT must be between 1 and 6 for fault tolerance, got: " + backupCount);
         }
         if (minClusterMembers < 1) {
             throw new IllegalArgumentException("HZ_INDEX_MIN_MEMBERS must be >= 1, got: " + minClusterMembers);
@@ -32,9 +32,9 @@ public record HazelcastIndexConfig(
     }
 
     public static HazelcastIndexConfig fromEnv() {
-        int clusterBackupDefault = Math.max(1, Env.getInt("HZ_BACKUP_COUNT", 1));
-        int backupCount = Math.max(1, Env.getInt("HZ_INDEX_BACKUP_COUNT", clusterBackupDefault));
-        int minMembers = Math.max(1, Env.getInt("HZ_INDEX_MIN_MEMBERS", 1));
+        int clusterBackupDefault = Env.getInt("HZ_BACKUP_COUNT", 1);
+        int backupCount = Env.getInt("HZ_INDEX_BACKUP_COUNT", clusterBackupDefault);
+        int minMembers = Env.getInt("HZ_INDEX_MIN_MEMBERS", 1);
         boolean requireClusterSafe = Env.getBool("HZ_INDEX_REQUIRE_CLUSTER_SAFE", true);
         boolean failOnLoss = Env.getBool("HZ_INDEX_FAIL_READY_ON_PARTITION_LOSS", true);
         String prefix = Env.get("HZ_INDEX_MAP_PREFIX", DEFAULT_MAP_PREFIX);

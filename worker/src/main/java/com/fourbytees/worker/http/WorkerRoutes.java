@@ -4,11 +4,11 @@ import com.fourbytees.common.constants.SystemConstants;
 import com.fourbytees.common.jms.JmsSupplier;
 import com.fourbytees.common.node.NodeIdentity;
 import com.fourbytees.common.node.TaskLedger;
+import com.fourbytees.common.spi.ClusterDiagnosticsSupport;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
 import com.fourbytees.common.spi.SnapshotSupport;
-import com.fourbytees.index.hazelcast.HazelcastIndexDiagnostics;
 import com.fourbytees.indexing.http.IndexHandlers;
 import com.fourbytees.indexing.service.IndexRebuilder;
 import com.fourbytees.indexing.service.IndexingOrchestrator;
@@ -54,17 +54,17 @@ public class WorkerRoutes {
         this.rebuilder = rebuilder;
         this.backend = backend;
         this.searchRole = searchRole;
-        HazelcastIndexDiagnostics hzDiagnostics = backend.extension(HazelcastIndexDiagnostics.class)
-                .map(HazelcastIndexDiagnostics.class::cast)
+        ClusterDiagnosticsSupport clusterDiagnostics = backend.extension(ClusterDiagnosticsSupport.class)
+                .map(ClusterDiagnosticsSupport.class::cast)
                 .orElse(null);
         AtomicLong freshness = lastFreshnessMs != null ? lastFreshnessMs : new AtomicLong(-1L);
 
         this.http = new WorkerHttpSupport(config, identity, coordination, ledger, backend);
         this.diagnosticsRoutes = new DiagnosticsRoutes(
-                coordination, roles, ledger, queue, backend, hzDiagnostics, http);
+                coordination, roles, ledger, queue, backend, clusterDiagnostics, http);
         this.healthAndIdentityRoutes = new HealthAndIdentityRoutes(
                 config, identity, coordination, roles, ledger, queue, documents, backend,
-                snapshotSupport, hzDiagnostics, freshness, diagnosticsRoutes::clusterSummary, http);
+                snapshotSupport, clusterDiagnostics, freshness, diagnosticsRoutes::clusterSummary, http);
         this.roleManagementRoutes = new RoleManagementRoutes(identity, coordination, roles, http);
         this.snapshotRoutes = new SnapshotRoutes(snapshotSupport, http);
     }

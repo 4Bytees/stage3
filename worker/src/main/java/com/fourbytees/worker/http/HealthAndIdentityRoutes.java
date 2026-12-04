@@ -3,11 +3,11 @@ package com.fourbytees.worker.http;
 import com.fourbytees.common.constants.SystemConstants;
 import com.fourbytees.common.node.NodeIdentity;
 import com.fourbytees.common.node.TaskLedger;
+import com.fourbytees.common.spi.ClusterDiagnosticsSupport;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
 import com.fourbytees.common.spi.SnapshotSupport;
-import com.fourbytees.index.hazelcast.HazelcastIndexDiagnostics;
 import com.fourbytees.ingestion.queue.CrawlTaskQueue;
 import com.fourbytees.worker.config.WorkerConfig;
 import com.fourbytees.worker.role.RoleManager;
@@ -34,14 +34,14 @@ final class HealthAndIdentityRoutes {
     private final DocumentStore documents;
     private final IndexBackend backend;
     private final SnapshotSupport snapshotSupport;
-    private final HazelcastIndexDiagnostics hzDiagnostics;
+    private final ClusterDiagnosticsSupport clusterDiagnostics;
     private final AtomicLong lastFreshnessMs;
     private final Supplier<Map<String, Object>> clusterSummary;
     private final WorkerHttpSupport http;
 
     HealthAndIdentityRoutes(WorkerConfig config, NodeIdentity identity, Coordination coordination, RoleManager roles,
                             TaskLedger ledger, CrawlTaskQueue queue, DocumentStore documents, IndexBackend backend,
-                            SnapshotSupport snapshotSupport, HazelcastIndexDiagnostics hzDiagnostics,
+                            SnapshotSupport snapshotSupport, ClusterDiagnosticsSupport clusterDiagnostics,
                             AtomicLong lastFreshnessMs, Supplier<Map<String, Object>> clusterSummary,
                             WorkerHttpSupport http) {
         this.config = config;
@@ -53,7 +53,7 @@ final class HealthAndIdentityRoutes {
         this.documents = documents;
         this.backend = backend;
         this.snapshotSupport = snapshotSupport;
-        this.hzDiagnostics = hzDiagnostics;
+        this.clusterDiagnostics = clusterDiagnostics;
         this.lastFreshnessMs = lastFreshnessMs;
         this.clusterSummary = clusterSummary;
         this.http = http;
@@ -122,8 +122,8 @@ final class HealthAndIdentityRoutes {
             }
         }
 
-        if (hzDiagnostics != null) {
-            HazelcastIndexDiagnostics.ReadinessReport pr = hzDiagnostics.checkReadiness();
+        if (clusterDiagnostics != null) {
+            ClusterDiagnosticsSupport.ReadinessStatus pr = clusterDiagnostics.checkReadinessStatus();
             checks.put("hazelcastRunning", pr.hazelcastRunning());
             checks.put("partitionTableInitialized", pr.partitionTableInitialized());
             checks.put("localMemberSafe", pr.localMemberSafe());

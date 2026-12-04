@@ -1,13 +1,16 @@
 package com.fourbytees.common.coord.hz;
 
 import com.fourbytees.common.constants.SystemConstants;
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.spi.ClusterInfo;
 import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DistributedLock;
 import com.fourbytees.common.spi.KeyValueStore;
 import com.fourbytees.common.spi.KeyedLock;
 import com.hazelcast.cluster.Member;
+import com.hazelcast.core.HazelcastException;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.core.HazelcastInstanceNotActiveException;
 import com.hazelcast.map.IMap;
 
 import java.util.ArrayList;
@@ -68,16 +71,20 @@ public class HazelcastCoordination implements Coordination {
 
     @Override
     public ClusterInfo clusterInfo() {
-        Member local = hazelcast.getCluster().getLocalMember();
-        List<ClusterInfo.Member> members = new ArrayList<>();
-        for (Member member : hazelcast.getCluster().getMembers()) {
-            members.add(new ClusterInfo.Member(
-                    member.getUuid().toString(),
-                    String.valueOf(member.getAddress()),
-                    member.getAttribute("nodeId"),
-                    member.getUuid().equals(local.getUuid())));
+        try {
+            Member local = hazelcast.getCluster().getLocalMember();
+            List<ClusterInfo.Member> members = new ArrayList<>();
+            for (Member member : hazelcast.getCluster().getMembers()) {
+                members.add(new ClusterInfo.Member(
+                        member.getUuid().toString(),
+                        String.valueOf(member.getAddress()),
+                        member.getAttribute("nodeId"),
+                        member.getUuid().equals(local.getUuid())));
+            }
+            return new ClusterInfo(local.getUuid().toString(), hazelcast.getConfig().getClusterName(),
+                    members.size(), members);
+        } catch (HazelcastException | HazelcastInstanceNotActiveException e) {
+            throw new StorageException("Hazelcast cluster info is unavailable", e);
         }
-        return new ClusterInfo(local.getUuid().toString(), hazelcast.getConfig().getClusterName(),
-                members.size(), members);
     }
 }
