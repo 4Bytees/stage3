@@ -48,8 +48,8 @@ June Argoitia Aguirrezabalaga & [Student ID to be completed]\\
 Sara Dévora Ortega & [Student ID to be completed]\\
 \end{tabular}
 
-\textit{Submission note: complete the four student IDs and replace the video URL placeholder.
-The requested repository URL is retained here; verify its spelling before submission.}
+\textit{Submission note: complete the four student IDs and replace the video URL placeholder
+before final submission.}
 
 \newpage
 \tableofcontents
@@ -58,35 +58,43 @@ The requested repository URL is retained here; verify its spelling before submis
 \section*{2. Objectives and alternatives}
 \addcontentsline{toc}{section}{2. Objectives and alternatives}
 Stage 3 extends the Stage 2 engine with multi-host deployment, explicit worker attribution,
-strict readiness, dynamic discovery, controlled experiments, and evidence generation. The
-evaluation compares two index placement strategies under the same deterministic corpus and
+strict readiness, dynamic discovery, controlled experiments, and pure-Java evidence generation.
+The evaluation compares two index placement strategies under the same deterministic corpus and
 search workload:
 \begin{itemize}
   \item \textbf{Design A:} per-worker local SQLite indexes distributed as versioned snapshots.
   \item \textbf{Design B:} a partitioned Hazelcast in-memory index with synchronous backups.
 \end{itemize}
 
-The Stage 2 technical corrections carried forward into this evaluation were:
+The engineering corrections carried forward into Stage 3 were:
 \begin{enumerate}
-  \item Validate \texttt{HZ\_CP\_MEMBER\_COUNT} as either disabled or at least three, and apply it to
-        Hazelcast's CP group size.
-  \item Use synchronous JMS producer sends so successful enqueue responses are not returned
-        before broker acknowledgement.
-  \item Replace fixed-delay index-consumer reconnection with bounded exponential backoff and
-        reset the delay after recovery.
-  \item Log index failures with context while returning safe, non-sensitive HTTP error messages.
-  \item Apply the Gutenberg download timeout to the complete response body and cancel overdue
-        exchanges.
-  \item Treat author-filter \%, \_, and backslash characters literally in SQLite LIKE
-        queries.
-  \item Add focused regression tests for CP sizing, reconnect behavior, download deadlines,
-        search filtering, index error handling, and related asynchronous paths.
+  \item Run cluster coordination and Design B in AP mode (\texttt{HZ\_CP\_MEMBER\_COUNT=0}) without
+        CP Subsystem dependencies, while fail-fast validating any explicit CP configuration as an
+        odd integer $\ge 3$.
+  \item Enforce synchronous JMS producer sends (\texttt{alwaysSyncSend=true} with bounded send and
+        close timeouts) and never return HTTP 200 publication confirmations while the broker is
+        unreachable (\texttt{503 publish\_pending} with \texttt{published: false}).
+  \item Give each \texttt{BookDownloadedConsumer} thread an independent JMS connection with bounded
+        exponential backoff (\texttt{1s} to \texttt{30s}) so a single broker disconnect never tears
+        down sibling consumers or producer sessions.
+  \item Centralize sanitized HTTP error responses (\texttt{ApiErrors}) in \texttt{common-api} and
+        propagate explicit \texttt{StorageException} failures (\texttt{503}) rather than returning
+        silent empty results or leaking internal messages.
+  \item Enforce end-to-end Java 17 HTTP response-body deadlines with active cancellation
+        (\texttt{DeadlineHttpClient}) across Gutenberg downloads, Design A snapshot transfers, and
+        Consul agent calls.
+  \item Guarantee exact pagination totals when \texttt{offset} $\ge$ \texttt{total} and literal
+        case-insensitive author matching (\texttt{Locale.ROOT}, escaped \texttt{\%}, \texttt{\_},
+        and backslash) across both backends.
+  \item Modularize shared contracts into \texttt{common-api}, decouple Design A snapshots via the
+        \texttt{SnapshotSupport} SPI, split HTTP routers and diagnostics by SRP, and migrate all
+        shell/Python tooling to typed Java 17 modules under \texttt{devops/*}.
 \end{enumerate}
 
-The comparison is intended to determine whether snapshot distribution or distributed in-memory
-partitioning best satisfies the measured latency, freshness, throughput, resource, and
-failure-recovery requirements for the tested laboratory load. No architecture decision should
-be inferred from synthetic generator data.
+The comparison determines whether snapshot distribution or distributed in-memory partitioning best
+satisfies measured latency, freshness, throughput, resource footprint, availability, and integrity
+under the tested laboratory load. No architecture decision or causal claim is inferred without
+direct laboratory measurements.
 
 \section*{3. Deployment and coordination}
 \addcontentsline{toc}{section}{3. Deployment and coordination}
@@ -97,17 +105,17 @@ be inferred from synthetic generator data.
   box/.style={draw,rounded corners,align=center,minimum width=2.7cm,minimum height=0.9cm},
   link/.style={-{Stealth},thick}
 ]
-\node[box] (crawl) {Crawl worker\\local document access};
+\node[box] (crawl) {Crawl worker\\document store};
 \node[box,right=1.1cm of crawl] (broker) {ActiveMQ\\downloaded-book events};
 \node[box,right=1.1cm of broker] (index) {Index worker\\SQLite writer};
 \node[box,below=1.1cm of index] (snapshot) {Versioned SQLite\\snapshot endpoint};
 \node[box,left=1.1cm of snapshot] (search) {Search workers\\local SQLite copies};
 \node[box,left=1.1cm of search] (gateway) {Consul + Nginx\\public gateway};
-\node[box,above=1.0cm of index] (hz) {Hazelcast\\coordination + versions};
+\node[box,above=1.0cm of index] (hz) {Hazelcast (AP)\\coordination + versions};
 \draw[link] (crawl) -- (broker);
 \draw[link] (broker) -- (index);
 \draw[link] (index) -- (snapshot);
-\draw[link] (snapshot) -- node[above,align=center]{HTTP snapshot\\download} (search);
+\draw[link] (snapshot) -- node[above,align=center]{HTTP snapshot\\download + SHA-256} (search);
 \draw[link] (search) -- (gateway);
 \draw[link] (index) -- (hz);
 \draw[link] (search) -- (hz);
@@ -133,16 +141,15 @@ be inferred from synthetic generator data.
 \end{center}
 
 \subsection*{Physical hosts and replica configuration}
-The checked-in examples use documentation-only addresses; replace them with laboratory
-addresses before launch. The table describes the four-host deployment roles; actual worker roles
-are set by each host's \texttt{ROLES} environment variable.
+The checked-in examples use documentation-only addresses; replace them with laboratory addresses
+before launch. Actual worker roles are configured via each host's \texttt{ROLES} variable.
 
 \begin{center}
 \begin{tabular}{llll}
 \toprule
 Host & Services & Worker HTTP & Hazelcast\\
 \midrule
-node1 & Consul, ActiveMQ, Nginx, worker & 7080 & 5701\\
+node1 & Consul, ActiveMQ, Nginx gateway, worker & 7080 & 5701\\
 node2 & worker & 7081 & 5701\\
 node3 & worker & 7082 & 5701\\
 node4 & worker & 7083 & 5701\\
@@ -150,113 +157,129 @@ node4 & worker & 7083 & 5701\\
 \end{tabular}
 \end{center}
 
-All physical examples set \texttt{HZ\_CP\_MEMBER\_COUNT=3}. Design B defaults to one synchronous
-backup for each index partition (\texttt{HZ\_INDEX\_BACKUP\_COUNT=1}). Design A backs up Hazelcast
-coordination maps, but its SQLite files remain local; snapshot download is the mechanism for
-bringing a search copy to the published logical index version.
+All local and multi-host Compose profiles configure \texttt{HZ\_CP\_MEMBER\_COUNT=0} (pure AP mode
+without CP Subsystem), avoiding CP quorum stalls on 2-node baselines (\texttt{baseline-2n}) and
+during multi-node failure tests. Design B defaults to one synchronous backup per index partition
+(\texttt{HZ\_INDEX\_BACKUP\_COUNT=1}). Design A backs up Hazelcast coordination maps, while local
+SQLite files are distributed through versioned HTTP snapshots verified by SHA-256.
 
-\subsection*{Worker matrix, task ownership, and recovery}
-WORKER\_ID and NODE\_HOST identify the instance that handled each HTTP operation. The
-response headers X-Worker-Id, X-Node-Host, and X-Served-Version, along with request/task
-IDs, are captured by the worker-matrix script. Asynchronous crawling and indexing records carry
-the node and worker identity with the book/event identifier.
+\subsection*{Worker matrix, discovery, and public API isolation}
+\texttt{WORKER\_ID} and \texttt{NODE\_HOST} identify the instance serving each HTTP request via
+\texttt{X-Worker-Id}, \texttt{X-Node-Host}, and \texttt{X-Served-Version} headers, alongside
+task-ledger records captured by \texttt{devops-integration-test.jar} and
+\texttt{devops-monitor.jar}. Workers can reassign \texttt{crawl}, \texttt{index}, and
+\texttt{search} roles dynamically via \texttt{POST /internal/roles} without restarting.
 
-The task ledger and Hazelcast coordination maps record task ownership and leases. A worker can
-change its crawl, index, and search roles through the internal roles API without
-restarting. Readiness is strict for search: the search role must be active, Hazelcast
-coordination must be healthy, and the index backend must meet its readiness contract. Design A
-requires the local snapshot to be at the published version (within the configured tolerance);
-Design B requires an operational member and healthy distributed index.
-
-Workers optionally register in Consul. Its HTTP /ready check controls health status, and
-Consul Template renders only passing search workers in Nginx's upstream. Public requests are
-restricted to GET /search, GET /books/\{id\}, GET /search/filters, and
-GET /gateway/health; internal routes, /ready, and /metrics are not proxied. The physical
-network requirements, including worker ports 7080--7083, Hazelcast 5701, ActiveMQ 61616,
-Consul 8500/8300/8301, gateway 7000, and corpus server 8090, are listed in
-deploy/cluster/README.md.
+Workers register with Consul using an HTTP \texttt{/ready} health check. The public gateway runs a
+single shell-free container using Consul Template's native \texttt{-exec} mode to supervise Nginx
+and reload it with \texttt{SIGHUP}. Public traffic on port 7000 is restricted strictly to
+\texttt{GET /search}, \texttt{GET /books/\{id\}}, \texttt{GET /search/filters}, and
+\texttt{GET /gateway/health}; \texttt{/internal/*}, \texttt{/ingest*}, \texttt{/index*},
+\texttt{/ready}, and \texttt{/metrics} return HTTP 403 and are never proxied.
 
 \section*{4. Experimental method}
 \addcontentsline{toc}{section}{4. Experimental method}
-The benchmark fixture serves deterministic plain-text books at port 8090. Every document has a
-shared query term and an ID-specific term used as a visibility ground truth. The default corpus
-tiers are 10, 25, 50, and 100 books, with a fixed incremental batch added at each growth step.
-The search workload warms the service before measured windows and uses sustained 15-second
-windows at concurrency 1, 8, and 16 by default.
+All experiments are driven by the Java 17 automation CLI (\texttt{devops-automation.jar}) and save
+raw artifacts exclusively under \texttt{results/runs/<run\_id>/}. The deterministic corpus server
+at port 8090 generates realistic Gutenberg-formatted documents (default 400 words per book, 2000-term
+Zipf-skewed vocabulary, shared \texttt{commonterm}, and unique ground-truth \texttt{idtermx...}).
+Real unique postings counts are computed directly with \texttt{BodyTokenizer} rather than estimated.
 
-The baseline is two physical nodes; the additional configurations are three nodes, four nodes,
-and process scaling. Run each configuration for both designs while holding fixture corpus,
-queries, worker roles, Docker resource settings, and gateway path constant. Record host
-specifications, software versions, exact run\_id, configuration, and UTC timestamps in the
-laboratory log before interpreting results.
+\begin{enumerate}
+  \item \textbf{Index growth and fixed-batch incremental cost:} corpus tiers grow across
+        25, 100, 250, and 500 books (configurable). At each tier, the runner records real index
+        size (\texttt{index\_size\_MB}), real postings throughput, and the cost of indexing an
+        identical fixed incremental batch (default 20 books) against the growing index.
+  \item \textbf{Controlled paired comparisons and clean freshness:} before timed search windows,
+        the runner verifies search-result equivalence on common and unique probe terms and records
+        host hardware, JVM version, OS, Git commit SHA, and exact CLI parameters in
+        \texttt{benchmark.json}. Freshness is measured individually per dedicated probe document
+        from index commit/update to first visibility on \texttt{/search}, eliminating batch
+        accumulation bias. No external process-spawn overhead is included in request latency.
+  \item \textbf{Sustained search load, concurrent warm-up, repetitions, and full-phase telemetry:}
+        each concurrency level (1, 8, and 16) runs a concurrent time-based warm-up (default 10 s)
+        followed by sustained 60-second measurement windows repeated 3 times, reporting mean,
+        standard deviation, and 95 \% Student-$t$ confidence intervals alongside p50, p95, p99, and
+        maximum latencies. Resource telemetry (CPU, resident memory, network, and block I/O across
+        workers and supporting services) is sampled concurrently during ingestion, indexing,
+        incremental updates, search, and chaos phases.
+  \item \textbf{Controlled parallel chaos (1, 2, and 3 simultaneous nodes):} chaos experiments stop
+        1, 2, or 3 containers concurrently via \texttt{CompletableFuture} under active search,
+        ingestion, and indexing traffic, snapshot \texttt{/internal/diagnostics/cluster}
+        before/during/after, and analyze availability phases strictly separately from post-recovery
+        integrity reconciliation (\texttt{confirmed\_lost}, \texttt{in\_flight\_or\_pending}, and
+        \texttt{duplicate\_result\_ids}).
+\end{enumerate}
 
-Measurements include durable ingestion throughput, indexing documents and estimated postings
-per second, incremental indexing cost, time from durable ingestion to successful search
-visibility, request throughput, mean/p50/p95/p99/maximum latency, errors, and concurrent CPU,
-memory, network, and block I/O telemetry. The scripts do not include docker exec in request
-latency.
-
-Chaos scenarios stop one node and then two nodes concurrently for bounded windows while search
-and write traffic continue. Capture warm-up, unavailable, and recovery phases. Availability
-(HTTP success/5xx/timeouts and latency) is analyzed separately from integrity (attempted,
-ingested, indexed, and searchable IDs; duplicate results). Exact command lines are documented
-in the repository README and docs/benchmarks/README.md.
+The baseline topology is two physical nodes (\texttt{baseline-2n}); additional configurations are
+three nodes (\texttt{3n}), four nodes (\texttt{4n}), and \texttt{process-scaling}. Paired Design A
+and Design B runs are checked automatically by \texttt{PairedRunValidator}
+(\texttt{report --strict-pairing}) before rendering report figures and tables.
 
 \section*{5. Results}
 \addcontentsline{toc}{section}{5. Results}
-Populate this section only from laboratory runs. The following generated tables and figures
-must be regenerated after raw results have been collected:
+Populate this section only from measured laboratory runs under \texttt{results/runs/}. Regenerate
+the following tables and 300-DPI PNG figures via
+\texttt{java -jar devops/automation/target/devops-automation.jar report --strict-pairing}:
 
 \input{generated/table_node_task_matrix.tex}
 \input{generated/table_benchmark_comparison.tex}
+\input{generated/table_incremental_indexing.tex}
 \input{generated/table_chaos_integrity.tex}
 
 \begin{figure}[htbp]
 \centering
 \includegraphics[width=\textwidth]{generated/fig_scaling_throughput_latency.png}
-\caption{Search throughput and latency across scaling configurations.}
+\caption{Search throughput and p95 latency across concurrency levels and scaling configurations.}
 \label{fig:scaling}
 \end{figure}
 
 \begin{figure}[htbp]
 \centering
 \includegraphics[width=\textwidth]{generated/fig_indexing_and_freshness.png}
-\caption{Indexing throughput and index freshness.}
+\caption{Indexing throughput (largest corpus tier) and clean per-document index freshness.}
 \label{fig:indexing-freshness}
 \end{figure}
 
 \begin{figure}[htbp]
 \centering
+\includegraphics[width=\textwidth]{generated/fig_incremental_indexing_cost.png}
+\caption{Fixed-batch incremental indexing latency and real postings throughput vs. existing index size.}
+\label{fig:incremental-indexing}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
 \includegraphics[width=\textwidth]{generated/fig_resource_footprint.png}
-\caption{Resource footprint sampled during sustained load.}
+\caption{Concurrent CPU and resident memory footprint separated by design, scaling configuration, and container.}
 \label{fig:resource-footprint}
 \end{figure}
 
 \begin{figure}[htbp]
 \centering
 \includegraphics[width=\textwidth]{generated/fig_chaos_timeline.png}
-\caption{Search availability, readiness, discovery, and latency through failure and recovery.}
+\caption{Rolling search availability and latency timeline across warm-up, failure, and recovery phases.}
 \label{fig:chaos-timeline}
 \end{figure}
 
-\textbf{Evidence and interpretation to complete:} cite the run\_id for every comparison, list
-Consul registration, unready, and recovery timestamps with propagation durations, and report
-one-node and two-node failure timelines. Add video timestamps that show each deployment and
-experiment. The \texttt{--mock-sample} output is pipeline validation only and must never be reported
+\textbf{Evidence and interpretation to complete in laboratory:} cite the exact \texttt{run\_id}
+for every paired comparison, report host specifications and UTC timestamps from
+\texttt{benchmark.json}, list Consul registration/deregistration/recovery propagation durations,
+report 1-, 2-, and 3-node parallel failure timelines, and link YouTube demonstration timestamps.
+The \texttt{--mock-sample} mode validates the chart/table pipeline only and must never be reported
 as measured results.
 
 \section*{6. Design choice}
 \addcontentsline{toc}{section}{6. Design choice}
-Select the recommended design only after completing the measurements above. The decision must
-cite the measured run IDs and compare search throughput and tail latency, freshness, indexing
-cost, resource footprint, availability, and integrity. Design A trades snapshot transfer and
-per-worker local storage for an isolated local query index; Design B trades distributed-map
-coordination and memory for a shared partitioned index with synchronous backups.
+Select the recommended design only after collecting and verifying the paired laboratory runs above.
+Base the recommendation strictly on the measured \texttt{run\_id} evidence comparing search
+throughput and tail latency across concurrency curves, clean freshness, fixed-batch incremental
+indexing scaling, resource footprint per configuration, availability, and post-recovery integrity.
 
-State the tested workload boundary where the recommendation applies, the conditions (for
-example, corpus size, freshness target, memory ceiling, or node-failure tolerance) that would
-change the decision, and future work such as larger corpora, longer sustained load, network
-partition tests, and repeated confidence-interval measurements. Until actual experiment data
-is inserted, the architecture recommendation remains intentionally open.
+State the tested workload boundary where the recommendation holds, the conditions (corpus size,
+freshness SLA, memory budget, or simultaneous node-failure tolerance) that would shift the choice,
+and concrete future work (e.g. larger real Gutenberg corpora, network-partition injection, and
+multi-zone persistence). Until real laboratory measurements are populated, the architecture
+decision remains intentionally open.
 
 \end{document}

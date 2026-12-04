@@ -1,9 +1,13 @@
 # Stage 3 — Distributed Search Engine
 
 Stage 3 compares two distributed index architectures for the 4Bytees search engine. The
-implementation uses Java 17, a single role-configurable worker application, Hazelcast for
-coordination, ActiveMQ for asynchronous work, and Consul plus Consul Template and Nginx for
-search-worker discovery and public routing.
+implementation is 100 % Java 17 + declarative Docker Compose (zero Bash or Python scripts): a single
+role-configurable `worker.jar`, Hazelcast for AP coordination, ActiveMQ Classic for asynchronous
+events, Consul + Consul Template + Nginx for dynamic search-worker discovery, and three typed Java
+DevOps modules (`devops/monitor`, `devops/automation`, `devops/integration-test`) for verification,
+benchmarking, chaos testing, and pure-Java 300-DPI report generation.
+
+**Repository:** `https://github.com/4Bytees/stage_3`
 
 ## Prerequisites
 
@@ -13,19 +17,36 @@ search-worker discovery and public routing.
 | Maven | 3.9 or newer |
 | Docker Engine | 24.0 or newer |
 | Docker Compose | v2.20 or newer (`docker compose`, not legacy `docker-compose`) |
-| Python | 3.10 or newer |
-| Matplotlib | 3.7 or newer, only for report artifact generation |
 
 The worker image is built from `maven:3.9.6-eclipse-temurin-17` and runs on
-`eclipse-temurin:17-jre-jammy`. Project dependency versions are pinned in the root POM and
-container image tags. Verify the installed tools with `java -version`, `mvn -version`,
-`docker version`, `docker compose version`, and `python --version`.
+`eclipse-temurin:17-jre-jammy` using a direct `ENTRYPOINT ["java", "-jar", "/app/app.jar"]`
+(configured via `JAVA_TOOL_OPTIONS`). The public gateway runs a single declarative container
+using `consul-template -exec="nginx -g 'daemon off;'" -exec-reload-signal=SIGHUP` with
+`CONSUL_HTTP_ADDR`.
 
-Build and run the automated tests from the repository root:
+Verify the installed tools with `java -version`, `mvn -version`, `docker version`, and
+`docker compose version`.
+
+Build, run all unit tests, and package all executable JARs (`worker.jar`, `devops-monitor.jar`,
+`devops-automation.jar`, `devops-integration-test.jar`) from the repository root:
 
 ```text
-mvn clean test
+mvn clean package
 ```
+
+## Module layout
+
+- `common-api` — pure domain models, SPIs (`IndexBackend`, `SnapshotSupport`, `DocumentStore`),
+  parsers, `ApiErrors`, `DeadlineHttpClient`, and `StorageException` (zero Hazelcast/ActiveMQ deps).
+- `common` — Hazelcast coordination (`coord.hz`) and ActiveMQ JMS (`jms`) infrastructure adapters.
+- `core-ingestion`, `core-indexing`, `core-search` — crawl, indexing, and search roles + HTTP handlers.
+- `index-backends/local-sqlite` — **Design A** (local SQLite + versioned snapshot publication/sync).
+- `index-backends/hazelcast-index` — **Design B** (partitioned Hazelcast `IMap`s + sync backups).
+- `worker` — role-configurable worker runtime (`worker/target/worker.jar`).
+- `devops/monitor` — `task-matrix`, `cluster-watch`, and concurrent `resource-sampler` CLI.
+- `devops/automation` — `corpus-server`, `seed`, `benchmark`, `chaos`, and pure-Java `report` CLI.
+- `devops/integration-test` — `e2e-smoke`, `verify-workers-roles`, `verify-discovery` CLI + Maven
+  profile `-P integration-tests` (`maven-failsafe-plugin`).
 
 ## Architecture
 
@@ -33,19 +54,20 @@ mvn clean test
 
 Each search worker serves queries from its own local SQLite index. Index workers build an index
 and publish versioned SQLite snapshots through their worker HTTP endpoint. The published version
-and snapshot URL are coordinated through Hazelcast; a search worker downloads and applies the
-snapshot before reporting itself ready. SQLite files are local to workers and are not shared
-between physical hosts. Set `SNAPSHOT_ADVERTISE_HOST` and `SNAPSHOT_ADVERTISE_PORT` to a physical
-address reachable by all search workers.
+and snapshot URL are coordinated through Hazelcast; a search worker downloads (with an end-to-end
+HTTP body deadline), verifies SHA-256 and size, and atomically swaps the snapshot before reporting
+itself ready. SQLite files are local to workers and are not shared between physical hosts. Set
+`SNAPSHOT_ADVERTISE_HOST` and `SNAPSHOT_ADVERTISE_PORT` to a physical address reachable by all
+search workers.
 
 ### Design B — Distributed Partitioned Hazelcast In-Memory Index
 
 Index maps hold postings, book data, book-term relationships, and facets across Hazelcast
 members. Hazelcast partitions map entries and stores synchronous backups according to
-`HZ_INDEX_BACKUP_COUNT` (one backup in the supplied cluster examples). Each worker receiving an
-HTTP search request executes its search handler, which reads the distributed maps; partition
-operations are served by Hazelcast partition owners. This design does not use a worker-side
-`IExecutorService` to dispatch the whole search request.
+`HZ_INDEX_BACKUP_COUNT` (one synchronous backup in the supplied cluster examples). Each worker
+receiving an HTTP search request executes its search handler directly against the distributed maps;
+partition operations are served by Hazelcast partition owners without a worker-side
+`IExecutorService`.
 
 ### Interchangeable workers and discovery
 
@@ -56,7 +78,8 @@ task evidence.
 
 When `CONSUL_ENABLED=true`, a worker registers itself with the Consul HTTP API and advertises a
 `/ready` HTTP check. Consul Template renders Nginx's `search_backend` only from passing
-`search-worker` instances. The public gateway on port `7000` exposes only:
+`search-worker` instances and reloads Nginx via `SIGHUP`. The public gateway on port `7000`
+exposes only:
 
 | Public route | Backend route / behavior |
 |---|---|
@@ -64,7 +87,7 @@ When `CONSUL_ENABLED=true`, a worker registers itself with the Consul HTTP API a
 | `GET /books/{id}` | Forwarded unchanged to a ready search worker |
 | `GET /search/filters` | Forwarded unchanged to a ready search worker |
 | `GET /gateway/health` | Served by Nginx; reports gateway liveness |
-| `/internal/*`, `/ready`, `/metrics` | Explicitly denied with `403`; never proxied |
+| `/internal/*`, `/ingest*`, `/index*`, `/ready`, `/metrics` | Explicitly denied with `403`; never proxied |
 | Every other route | `404` |
 
 The gateway preserves `X-Worker-Id`, `X-Node-Host`, and `X-Served-Version` in forwarded
@@ -74,18 +97,19 @@ responses. Direct worker and Consul endpoints are for trusted cluster traffic on
 
 | Component | Pinned version / setting | Purpose |
 |---|---|---|
-| Hazelcast | `5.3.6`; `HZ_BACKUP_COUNT=1`; `HZ_CP_MEMBER_COUNT=3` in physical examples | Cluster coordination and Design B distributed index |
-| ActiveMQ Classic | `5.18.3`; TCP `61616` | Durable asynchronous crawl/index events |
+| Hazelcast | `5.3.6`; `HZ_BACKUP_COUNT=1`; `HZ_CP_MEMBER_COUNT=0` (AP mode) | Cluster coordination and Design B distributed index |
+| ActiveMQ Classic | `5.18.3`; TCP `61616`; `alwaysSyncSend=true` | Durable asynchronous crawl/index events |
 | SQLite JDBC | `3.45.1.0` | Per-worker Design A index |
 | Consul | `1.17.3` | Worker registration and `/ready` health checks |
-| Consul Template | `0.39.1` | Render the healthy Nginx search upstream |
+| Consul Template | `0.39.1` (native `-exec`) | Render healthy Nginx search upstream and send `SIGHUP` |
 | Nginx | `1.27-alpine` | Public gateway on TCP `7000` |
-| Deterministic corpus | Python standard library; TCP `8090` | Reproducible Gutenberg-compatible fixture data |
+| Deterministic corpus & reports | Java 17 (`devops-automation.jar`, XChart `3.8.8`); TCP `8090` | Reproducible realistic corpus, benchmarks, chaos, and 300-DPI PNG/LaTeX artifacts |
 
-The cluster Compose examples set `HZ_CP_MEMBER_COUNT=3`. Design B uses
-`HZ_INDEX_BACKUP_COUNT=1`; increasing this to `2` trades additional memory for an extra
-synchronous index backup. Design A's Hazelcast map backups do not replicate its local SQLite
-files.
+All local and multi-host Compose profiles set `HZ_CP_MEMBER_COUNT=0` because coordination and
+Design B use AP data structures (`IMap` with synchronous backups) and do not depend on Hazelcast's
+CP Subsystem. This ensures clean 2-node baseline operation (`baseline-2n`) and resilience under
+multi-node failures without CP quorum stalls. If CP is explicitly enabled, `HazelcastSettings`
+enforces fail-fast validation requiring an odd member count `>= 3` (`3`, `5`, `7`, ...).
 
 ## Deploying on the laboratory machines
 
@@ -98,8 +122,9 @@ starting the cluster.
 2. Select `deploy/cluster/design-a/` or `deploy/cluster/design-b/`.
 3. Configure that host's `.env.nodeN.example` values: `NODE_HOST`, `WORKER_ID`,
    `ADVERTISE_HOST`, `ADVERTISE_PORT`, `HZ_MEMBERS`, `HZ_PUBLIC_ADDRESS`, `ACTIVEMQ_URL`,
-   `CONSUL_HOST`, `ROLES`, and the Hazelcast backup/CP settings. For Design A also configure
-   `SNAPSHOT_ADVERTISE_HOST`, `SNAPSHOT_ADVERTISE_PORT`, and `READY_VERSION_TOLERANCE`.
+   `CONSUL_HOST`, `ROLES`, and the Hazelcast backup/CP settings (`HZ_CP_MEMBER_COUNT=0`). For
+   Design A also configure `SNAPSHOT_ADVERTISE_HOST`, `SNAPSHOT_ADVERTISE_PORT`, and
+   `READY_VERSION_TOLERANCE`.
 4. On node 1, start the coordinator profile from the selected design directory:
    `docker compose --env-file .env.node1.example -f docker-compose.node1.yml up --build -d`.
 5. On each of nodes 2, 3, and 4, start its worker profile:
@@ -108,104 +133,130 @@ starting the cluster.
 6. Confirm worker readiness directly at `http://<node-host>:<worker-port>/ready`, then confirm
    the gateway at `http://<node1-host>:7000/gateway/health`.
 7. Start the deterministic corpus fixture on a host reachable by crawler workers:
-   `python scripts/serve_benchmark_corpus.py --bind 0.0.0.0 --port 8090`. Configure worker
-   `GUTENBERG_URL_TEMPLATE` as `http://<fixture-host>:8090/%d`.
-
-The supplied Consul `-dev` profile is for a trusted laboratory network, not production. The
-cluster Compose profiles and all required physical ports are documented in the cluster guide.
+   `java -jar devops/automation/target/devops-automation.jar corpus-server --bind 0.0.0.0 --port 8090 --words-per-book 400 --vocab-size 2000`.
+   Configure worker `GUTENBERG_URL_TEMPLATE` as `http://<fixture-host>:8090/%d`.
 
 ## Reproducible verification and experiments
 
-All scripts save raw evidence below `docs/benchmarks/runs/<run_id>/`. The run directory is
-git-ignored so experiment data does not become an accidental source commit.
+All Java DevOps commands write raw evidence exclusively under the canonical git-ignored path
+`results/runs/<run_id>/`.
 
-### (a) Node × task matrix and in-place role change
+### (a) Local E2E smoke test and Maven integration profile
 
-Edit [`docs/benchmarks/workers.example.json`](docs/benchmarks/workers.example.json) to use the
-worker URLs and an available fixture book ID, then run:
-
-```text
-python scripts/verify_workers_and_roles.py --workers-json docs/benchmarks/workers.example.json
-```
-
-The script invokes ingestion, indexing, and search on the configured workers, records tracing
-headers and request/task evidence IDs, changes a worker's roles without restarting it, then
-restores its original roles. It writes JSON, CSV, and Markdown evidence.
-
-### (b) Discovery and readiness lifecycle
-
-Start the lifecycle monitor while registering, making unready, stopping, and recovering a
-search worker:
+Against `deploy/local/design-a/` or `deploy/local/design-b/` (workers exposed on `7001`–`7004`,
+public gateway on `7000`):
 
 ```text
-python scripts/verify_discovery_lifecycle.py --consul-url http://192.168.1.101:8500 --gateway-url http://192.168.1.101:7000 --duration-seconds 120 --toggle-worker http://192.168.1.103:7082
+java -jar devops/integration-test/target/devops-integration-test.jar e2e-smoke \
+  --nodes http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004 \
+  --gateway-url http://localhost:7000
 ```
 
-The output contains UTC observations and Consul/Nginx propagation durations. The optional
-`--toggle-worker` path demonstrates role-based readiness changes without stopping a process;
-stop/recovery observations require coordinating the monitor with the operator's deployment
-actions.
-
-### (c) Comparative benchmarks
-
-Start the fixture server as described above. Run once for each design and scaling configuration;
-the labels are stored in the artifacts so the report generator can compare like-for-like runs.
-Example for Design A, baseline two nodes:
+Or through Maven Failsafe:
 
 ```text
-python scripts/run_benchmarks.py --design design-a --scaling-configuration baseline-2n --ingest-url http://192.168.1.101:7080 --index-url http://192.168.1.102:7081 --gateway-url http://192.168.1.101:7000 --containers stage3-worker-1,stage3-worker-2
+mvn verify -P integration-tests \
+  -Dcluster.nodes=http://localhost:7001,http://localhost:7002,http://localhost:7003,http://localhost:7004 \
+  -Dcluster.gateway=http://localhost:7000
 ```
 
-Repeat with `--design design-b` and with `--scaling-configuration 3n`, `4n`, and
-`process-scaling` for the corresponding laboratory topology. The defaults use deterministic
-corpus tiers of 10, 25, 50, and 100 books; a fixed ten-book incremental batch; a warm-up; and
-15-second sustained search windows at concurrency 1, 8, and 16. Index throughput, estimated
-postings throughput, freshness, search percentiles, errors, and concurrent Docker resource
-samples are stored separately. `--containers` uses the selected Docker context and does not
-include `docker exec` time.
+### (b) Node × task matrix and in-place role change
 
-### (d) Bounded chaos experiment
-
-This command deliberately stops only the named Docker containers. Check the Docker context and
-obtain authorization before using `--confirm-disruption`:
+Edit [`docs/benchmarks/workers.example.json`](docs/benchmarks/workers.example.json) with your
+worker URLs and run:
 
 ```text
-python scripts/run_chaos_experiment.py --gateway-url http://192.168.1.101:7000 --ingest-url http://192.168.1.101:7080 --index-url http://192.168.1.102:7081 --containers stage3-worker-2 --ready-urls http://192.168.1.102:7081 --failure-seconds 20 --recovery-seconds 20 --confirm-disruption
+java -jar devops/integration-test/target/devops-integration-test.jar verify-workers-roles \
+  --workers-json docs/benchmarks/workers.example.json
 ```
 
-Pass one or two exact container names; for a second simultaneous-node scenario, pass both
-comma-separated names. The script runs bounded search and ingest/index traffic, attempts to
-restore stopped containers even after an error, and records availability phases separately
-from the ingested/indexed ID reconciliation and duplicate checks.
-
-### (e) Generate report figures and tables
-
-Install Matplotlib once, after Python 3.10+ is available:
+Inspect the live ledger matrix or watch cluster status at any time via `devops-monitor.jar`:
 
 ```text
-python -m pip install "matplotlib>=3.7"
-python scripts/generate_report_artifacts.py
+java -jar devops/monitor/target/devops-monitor.jar task-matrix --worker-url http://192.168.1.101:7080
+java -jar devops/monitor/target/devops-monitor.jar cluster-watch --workers http://192.168.1.101:7080,http://192.168.1.102:7081
 ```
 
-The generator reads the JSON/CSV run artifacts and writes four 300-DPI PNG figures and three
-LaTeX tables under `report/generated/`. To test the pipeline without laboratory measurements,
-run `python scripts/generate_report_artifacts.py --mock-sample`; synthetic sample data must not
-be presented as experimental results.
+### (c) Discovery and readiness lifecycle
+
+```text
+java -jar devops/integration-test/target/devops-integration-test.jar verify-discovery \
+  --consul-url http://192.168.1.101:8500 \
+  --gateway-url http://192.168.1.101:7000 \
+  --duration-seconds 120 \
+  --toggle-worker http://192.168.1.103:7082
+```
+
+### (d) Comparative benchmarks
+
+Start `corpus-server` as described above. Run once for each design and scaling configuration
+(`baseline-2n`, `3n`, `4n`, `process-scaling`):
+
+```text
+java -jar devops/automation/target/devops-automation.jar benchmark \
+  --design design-a \
+  --scaling-configuration baseline-2n \
+  --ingest-url http://192.168.1.101:7080 \
+  --index-url http://192.168.1.102:7081 \
+  --gateway-url http://192.168.1.101:7000 \
+  --batch-sizes 25,100,250,500 \
+  --incremental-batch-size 20 \
+  --concurrency 1,8,16 \
+  --warmup-seconds 10 \
+  --duration-seconds 60 \
+  --repetitions 3 \
+  --containers stage3-worker-1,stage3-consul,stage3-gateway,stage3-activemq
+```
+
+Defaults use realistic 400-word deterministic books with exact real postings counted via
+`BodyTokenizer`, fixed-batch incremental updates at each growth tier, clean per-document
+freshness probes, search-equivalence verification, concurrent time-based warm-up, sustained
+60-second windows repeated 3 times (mean ± stddev and 95 % CI), full host/JVM/commit metadata,
+and concurrent resource telemetry across every phase (optionally including `--remote-docker-urls`
+for multi-host telemetry).
+
+### (e) Controlled chaos experiment (1, 2, or 3 simultaneous nodes)
+
+```text
+java -jar devops/automation/target/devops-automation.jar chaos \
+  --design design-b \
+  --scaling-configuration 4n \
+  --gateway-url http://192.168.1.101:7000 \
+  --ingest-url http://192.168.1.101:7080 \
+  --index-url http://192.168.1.102:7081 \
+  --containers stage3-worker-2,stage3-worker-3 \
+  --ready-urls http://192.168.1.103:7082,http://192.168.1.104:7083 \
+  --warmup-seconds 10 --failure-seconds 20 --recovery-seconds 25 \
+  --confirm-disruption
+```
+
+Pass 1, 2, or 3 comma-separated container names. Containers are stopped and restarted **in
+parallel** via `CompletableFuture`, cluster diagnostics are captured before/during/after, resource
+telemetry runs concurrently, and availability phases (`chaos-availability.csv`) are reported
+strictly separately from post-recovery integrity reconciliation (`chaos-integrity.csv`).
+
+### (f) Pure-Java report figures and LaTeX tables
+
+```text
+java -jar devops/automation/target/devops-automation.jar report --strict-pairing
+```
+
+Reads `results/runs/`, validates paired Design A vs Design B parameters, and writes **5 PNG
+figures (300 DPI)** and **4 LaTeX tables** under `report/generated/`. To test the pipeline
+offline without touching `results/runs/`, pass `--mock-sample` (never present synthetic data as
+measured laboratory results).
 
 ## Mapping run IDs to report artifacts
 
-| Artifact | Evidence used | Report output |
+| Artifact | Evidence used (`results/runs/<run_id>/`) | Report output (`report/generated/`) |
 |---|---|---|
 | Node × task | `worker-matrix.json` / `.csv` | `table_node_task_matrix.tex` |
-| Search scaling and latency | `benchmark.json`, `search-summary.csv` | `fig_scaling_throughput_latency.png` |
-| Index throughput and freshness | `benchmark.json`, `ingestion-indexing.csv`, `freshness.csv` | `fig_indexing_and_freshness.png`, `table_benchmark_comparison.tex` |
-| Resource footprint | `benchmark.json`, `resources.csv` | `fig_resource_footprint.png` |
-| Failure timeline | `chaos.json`, `chaos-traffic.csv`, `discovery-lifecycle.json` | `fig_chaos_timeline.png` |
+| Search scaling & concurrency curves | `benchmark.json`, `search-aggregated.csv` | `fig_scaling_throughput_latency.png` |
+| Index throughput & clean freshness | `benchmark.json`, `ingestion-indexing.csv`, `freshness.csv` | `fig_indexing_and_freshness.png`, `table_benchmark_comparison.tex` |
+| Fixed-batch incremental cost | `benchmark.json`, `incremental-indexing.csv` | `fig_incremental_indexing_cost.png`, `table_incremental_indexing.tex` |
+| Resource footprint by config | `benchmark.json`, `resources.csv` | `fig_resource_footprint.png` |
+| Failure timeline | `chaos.json`, `chaos-traffic.csv`, `chaos-cluster-diagnostics.json` | `fig_chaos_timeline.png` |
 | Availability and integrity | `chaos.json`, `chaos-availability.csv`, `chaos-integrity.csv` | `table_chaos_integrity.tex` |
-
-Include each experiment's `run_id` and the relevant UTC timestamps when citing results in the
-report. Raw run folders are intentionally ignored by Git; archive the evidence separately for
-submission if required.
 
 ## Technical report and demonstration
 
