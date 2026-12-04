@@ -106,6 +106,9 @@ public class CrawlRoleTest {
         assertTrue(documents.exists(11));
         assertEquals(CrawlTask.Status.DONE, queue.get(11).orElseThrow().status());
         assertEquals(List.of(11), documents.listUnpublishedIds(), "the sweeper will publish it later");
+        LedgerEntry entry = ledger.entries("crawl", null, 0).get(0);
+        assertTrue(entry.detail() != null && entry.detail().contains("publish_pending"),
+                "ledger must record publish_pending when broker send fails");
     }
 
     @Test

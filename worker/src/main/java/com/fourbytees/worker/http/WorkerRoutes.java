@@ -1,6 +1,8 @@
 package com.fourbytees.worker.http;
 
 import com.fourbytees.common.constants.SystemConstants;
+import com.fourbytees.common.error.StorageException;
+import com.fourbytees.common.http.ApiErrors;
 import com.fourbytees.common.model.LedgerEntry;
 import com.fourbytees.common.node.NodeIdentity;
 import com.fourbytees.common.node.TaskIds;
@@ -101,6 +103,14 @@ public class WorkerRoutes {
     public void register(Javalin app) {
         app.before(this::beforeRequest);
         app.after(this::afterRequest);
+        app.exception(StorageException.class, (e, ctx) -> {
+            log.error("Storage failure while handling {} {}", ctx.method(), ctx.path(), e);
+            json(ctx, 503, ApiErrors.storageUnavailable());
+        });
+        app.exception(Exception.class, (e, ctx) -> {
+            log.error("Unhandled failure while handling {} {}", ctx.method(), ctx.path(), e);
+            json(ctx, ApiErrors.statusForFailure(e), ApiErrors.bodyForFailure(e));
+        });
 
         IngestionHandlers ingest = new IngestionHandlers(queue, documents, outbox,
                 () -> roles.isActive(SystemConstants.ROLE_CRAWL));
@@ -177,7 +187,8 @@ public class WorkerRoutes {
                     .header("Content-Disposition", "attachment; filename=\"" + file.getFileName() + "\"")
                     .result(Files.newInputStream(file)); // Javalin closes the stream after sending it
         } catch (IOException e) {
-            json(ctx, 500, Map.of("error", "Failed to read snapshot: " + e.getMessage()));
+            log.error("Failed to stream snapshot v{} from {}", version, file, e);
+            json(ctx, 500, ApiErrors.internalServerError());
         }
     }
 
@@ -273,8 +284,8 @@ public class WorkerRoutes {
             topology.put("crawl_queue", queue.stats());
             json(ctx, 200, topology);
         } catch (RuntimeException e) {
-            json(ctx, 503, Map.of("error", "Cluster diagnostics unavailable",
-                    "message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            log.error("Cluster diagnostics failed", e);
+            json(ctx, 503, ApiErrors.serviceUnavailable("Cluster diagnostics are currently unavailable."));
         }
     }
 
@@ -301,7 +312,14 @@ public class WorkerRoutes {
                 ready = false;
                 reasons.add("index backend is not healthy");
             }
-            long served = safeServedVersion();
+            long served;
+            try {
+                served = backend.reader().servedVersion();
+            } catch (RuntimeException e) {
+                served = -1L;
+                ready = false;
+                reasons.add("failed to read served index version");
+            }
             long counter = safeIndexCounter();
             // Design A: a node is current when it holds the latest PUBLISHED SNAPSHOT (file already available);
             // the raw counter also moves with every book indexed on any index node and is shown for reference.
@@ -311,7 +329,7 @@ public class WorkerRoutes {
             checks.put("indexCounter", counter);
             long lag = published >= 0 && served >= 0 ? Math.max(0L, published - served) : Long.MAX_VALUE;
             checks.put("indexVersionTolerance", config.readyVersionTolerance);
-            if (served < 0 || (published >= 0 && lag > config.readyVersionTolerance)) {
+            if (served < 0 || published < 0 || lag > config.readyVersionTolerance) {
                 ready = false;
                 reasons.add("served index version " + served + " is behind published version " + published
                         + " by " + lag + " (allowed tolerance " + config.readyVersionTolerance + ")");
@@ -347,7 +365,7 @@ public class WorkerRoutes {
             checks.put("clusterSize", 0);
             checks.put("coordinationHealthy", false);
             ready = false;
-            reasons.add("cluster coordination unavailable: " + e.getMessage());
+            reasons.add("cluster coordination unavailable");
         }
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -393,14 +411,19 @@ public class WorkerRoutes {
     }
 
     private void status(Context ctx) {
-        boolean healthy = backend.reader().isHealthy();
+        boolean healthy;
+        try {
+            healthy = backend.reader().isHealthy();
+        } catch (RuntimeException e) {
+            healthy = false;
+        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("service", "worker");
         body.put("status", healthy ? "running" : "degraded");
         body.put("nodeId", identity.nodeId());
         body.put("index_status", healthy ? "connected" : "error");
-        body.put("active_index_version", coordination.indexVersion().current());
-        body.put("served_index_version", backend.reader().servedVersion());
+        body.put("active_index_version", safeIndexCounter());
+        body.put("served_index_version", safeServedVersion());
         body.put("last_freshness_ms", lastFreshnessMs.get());
         body.put("roles", roles.statuses());
         json(ctx, 200, body);

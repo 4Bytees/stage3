@@ -22,7 +22,7 @@ services:
       HZ_PORT: ${HZ_PORT:-5701}
       HZ_PUBLIC_ADDRESS: ${HZ_PUBLIC_ADDRESS:?Set this member's physical IP and Hazelcast port}
       HZ_BACKUP_COUNT: ${HZ_BACKUP_COUNT:-1}
-      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-3}
+      HZ_CP_MEMBER_COUNT: ${HZ_CP_MEMBER_COUNT:-0}
       DOCUMENT_STORE: hazelcast
       INDEX_BACKEND: local-sqlite
       GUTENBERG_URL_TEMPLATE: ${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}

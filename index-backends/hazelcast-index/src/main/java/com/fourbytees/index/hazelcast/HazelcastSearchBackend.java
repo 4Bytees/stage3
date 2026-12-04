@@ -1,5 +1,6 @@
 package com.fourbytees.index.hazelcast;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.Book;
 import com.fourbytees.common.model.SearchResult;
 import com.fourbytees.common.parser.BodyTokenizer;
@@ -181,12 +182,12 @@ public final class HazelcastSearchBackend implements SearchBackend {
     @Override
     public long servedVersion() {
         if (closed || !hazelcast.getLifecycleService().isRunning()) {
-            return -1L;
+            throw new StorageException("Hazelcast search backend is not active");
         }
         try {
             return coordination.indexVersion().current();
         } catch (RuntimeException e) {
-            return -1L;
+            throw new StorageException("Failed to read served index version from Hazelcast", e);
         }
     }
 

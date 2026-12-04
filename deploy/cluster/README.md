@@ -58,12 +58,15 @@ docker compose --env-file .env.node4.example -f docker-compose.worker.yml up --b
 
 Run only the command corresponding to the local host. The example files use
 `192.168.1.101` through `192.168.1.104`; edit all addresses consistently for the lab network.
-All example nodes configure `HZ_CP_MEMBER_COUNT=3`, the minimum CP quorum size. At least three
-CP-capable Hazelcast members must be available for CP operations. Design B uses
-`HZ_BACKUP_COUNT=1` and `HZ_INDEX_BACKUP_COUNT=1`: each index partition has one synchronous
-backup. Setting the index backup count to `2` is an available durability/capacity trade-off but
-requires more memory and cluster capacity. Design A also uses one backup for Hazelcast
-coordination maps; this does not replicate the local SQLite file itself.
+All example nodes configure `HZ_CP_MEMBER_COUNT=0` because coordination and Design B indexing
+use AP data structures (`IMap` with synchronous backups) and do not depend on Hazelcast's CP
+Subsystem. This guarantees safe scaling from 2 nodes (`baseline-2n`) up to 4 nodes and clean
+failover without CP quorum stalls. If CP is explicitly enabled in custom experiments, Hazelcast
+requires an odd member count of at least `3` (`3`, `5`, `7`, ...); any other positive value fails
+fast at startup. Design B uses `HZ_BACKUP_COUNT=1` and `HZ_INDEX_BACKUP_COUNT=1`: each index
+partition has one synchronous backup. Setting the index backup count to `2` is an available
+durability/capacity trade-off but requires more memory and cluster capacity. Design A also uses
+one backup for Hazelcast coordination maps; this does not replicate the local SQLite file itself.
 
 Use `docker compose ... down` on each host to stop its profile. Keep the node 1 Consul and
 ActiveMQ services available while other workers are expected to register and process events.

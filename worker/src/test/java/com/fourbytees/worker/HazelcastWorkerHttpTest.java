@@ -43,6 +43,11 @@ class HazelcastWorkerHttpTest {
         }
 
         @Override
+        public javax.jms.Connection openDedicatedConnection() throws javax.jms.JMSException {
+            throw new javax.jms.JMSException("No broker required for HTTP integration test");
+        }
+
+        @Override
         public boolean isAvailable() {
             return true;
         }

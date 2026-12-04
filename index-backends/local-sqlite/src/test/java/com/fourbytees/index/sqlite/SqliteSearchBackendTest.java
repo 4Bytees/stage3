@@ -33,16 +33,16 @@ class SqliteSearchBackendTest {
     }
 
     @Test
-    void authorFilterTreatsLikeWildcardsAsLiteralCharacters() throws Exception {
+    void authorFilterTreatsLikeWildcardsAndApostrophesAsLiteralCharacters() throws Exception {
         String databasePath = tempDir.resolve("literal-author.db").toString();
         SqliteStore store = new SqliteStore(databasePath);
-        store.saveBookIndex(new BookMetadata(1, "Literal", "Jane 100%_\\ Doe", "en", 1813),
+        store.saveBookIndex(new BookMetadata(1, "Literal", "Jane O'Brien 100%_\\ Doe", "en", 1813),
                 Map.of("novel", List.of(1)));
-        store.saveBookIndex(new BookMetadata(2, "Wildcard", "Jane 100XX\\Y Doe", "en", 1814),
+        store.saveBookIndex(new BookMetadata(2, "Wildcard", "Jane O'Brien 100XX\\Y Doe", "en", 1814),
                 Map.of("novel", List.of(1)));
         SqliteSearchBackend backend = new SqliteSearchBackend(databasePath, 1);
         try {
-            var result = backend.search("novel", "100%_\\", null, null, 0, 10);
+            var result = backend.search("novel", "O'Brien 100%_\\", null, null, 0, 10);
             assertEquals(1, result.total());
             assertEquals(1, result.books().size());
             assertEquals(1, result.books().get(0).getBook_id());

@@ -1,5 +1,6 @@
 package com.fourbytees.index.hazelcast;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.BookMetadata;
 import com.fourbytees.common.model.SearchResult;
 import com.fourbytees.common.parser.BodyTokenizer;
@@ -102,7 +103,10 @@ class HazelcastMultiNodeClusterTest {
             // -> readiness on surviving nodes must reflect minClusterMembers violation immediately (503 equivalent)
             cluster.instances.get(2).shutdown();
             assertFalse(reader3.isHealthy(), "stopped member must report unhealthy");
-            assertEquals(-1L, reader3.servedVersion());
+            assertThrows(StorageException.class, reader3::servedVersion,
+                    "stopped member must throw StorageException instead of returning -1");
+            assertThrows(StorageException.class, () -> cluster.store(2).booksCount(),
+                    "stopped store must throw StorageException instead of returning 0");
             assertFalse(reader1.isHealthy(), "with minClusterMembers=3, 2-member cluster must report not ready");
             assertTrue(diag1.checkReadiness().reasons().stream()
                     .anyMatch(r -> r.contains("minClusterMembers")), "reasons should report minClusterMembers");

@@ -1,10 +1,10 @@
 package com.fourbytees.common.store;
 
+import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.DocumentRecord;
 import com.fourbytees.common.spi.DocumentStore;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -64,7 +64,7 @@ public class FileDocumentStore implements DocumentStore {
             return Optional.of(new DocumentRecord(bookId, header, body, stored, "file",
                     Files.exists(dir.resolve(bookId + ".published"))));
         } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            throw new StorageException("Failed to read document " + bookId + " from " + dir, e);
         }
     }
 
@@ -79,7 +79,7 @@ public class FileDocumentStore implements DocumentStore {
                     .filter(name -> name.endsWith(".done"))
                     .forEach(name -> ids.add(Integer.parseInt(name.substring(0, name.length() - ".done".length()))));
         } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            throw new StorageException("Failed to list documents under " + baseDir, e);
         }
         Collections.sort(ids);
         return ids;
@@ -101,7 +101,7 @@ public class FileDocumentStore implements DocumentStore {
             Files.writeString(dir.resolve(bookId + ".published"), "PUBLISHED",
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            throw new StorageException("Failed to mark document " + bookId + " as published", e);
         }
     }
 
@@ -125,13 +125,16 @@ public class FileDocumentStore implements DocumentStore {
         if (!Files.exists(baseDir)) {
             return null;
         }
+        if (!Files.isDirectory(baseDir)) {
+            throw new StorageException("Document store base path is not a directory: " + baseDir);
+        }
         try (Stream<Path> stream = Files.walk(baseDir, 4)) {
             return stream.filter(Files::isDirectory)
                     .filter(dir -> Files.exists(dir.resolve(bookId + ".done")))
                     .findFirst()
                     .orElse(null);
         } catch (IOException e) {
-            return null;
+            throw new StorageException("Failed to scan document store at " + baseDir + " for book " + bookId, e);
         }
     }
 }

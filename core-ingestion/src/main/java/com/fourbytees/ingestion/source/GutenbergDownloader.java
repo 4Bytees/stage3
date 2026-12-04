@@ -1,6 +1,7 @@
 package com.fourbytees.ingestion.source;
 
 import com.fourbytees.common.config.Env;
+import com.fourbytees.common.http.DeadlineHttpClient;
 
 import java.io.IOException;
 import java.net.URI;
@@ -8,10 +9,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 public class GutenbergDownloader implements BookSource {
     public static final String DEFAULT_TEMPLATE = "https://www.gutenberg.org/cache/epub/%d/pg%d.txt";
@@ -59,7 +56,7 @@ public class GutenbergDownloader implements BookSource {
                 .GET()
                 .build();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            HttpResponse<String> response = sendWithBodyDeadline(request);
+            HttpResponse<String> response = DeadlineHttpClient.sendString(client, request, downloadTimeout);
             int status = response.statusCode();
             if (status == 404) {
                 throw new BookNotFoundException(bookId);
@@ -73,33 +70,6 @@ public class GutenbergDownloader implements BookSource {
             Thread.sleep(1000L * attempt);
         }
         throw new IOException("Unknown error while downloading book " + bookId);
-    }
-
-    private HttpResponse<String> sendWithBodyDeadline(HttpRequest request) throws IOException, InterruptedException {
-        CompletableFuture<HttpResponse<String>> exchange =
-                client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
-        CompletableFuture<HttpResponse<String>> deadline = exchange.copy()
-                .orTimeout(downloadTimeout.toMillis(), TimeUnit.MILLISECONDS);
-        try {
-            return deadline.get();
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof TimeoutException) {
-                throw new java.net.http.HttpTimeoutException(
-                        "HTTP response body exceeded " + downloadTimeout.toMillis() + " ms");
-            }
-            if (cause instanceof IOException ioException) {
-                throw ioException;
-            }
-            if (cause instanceof RuntimeException runtimeException) {
-                throw runtimeException;
-            }
-            throw new IOException("HTTP download failed", cause);
-        } finally {
-            if (!exchange.isDone()) {
-                exchange.cancel(true);
-            }
-        }
     }
 
     public static Fetched split(String fullText) {

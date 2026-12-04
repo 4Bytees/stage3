@@ -25,6 +25,8 @@ public class JmsSupplier {
     private final double redeliveryBackoff;
     private final long redeliveryMaxDelayMs;
     private final int redeliveryMax;
+    private final int sendTimeoutMs;
+    private final int closeTimeoutMs;
     private Connection connection;
 
     public JmsSupplier(String url) {
@@ -36,11 +38,19 @@ public class JmsSupplier {
     }
 
     public JmsSupplier(String url, long initialDelayMs, double backoff, long maxDelayMs, int maxRedeliveries) {
+        this(url, initialDelayMs, backoff, maxDelayMs, maxRedeliveries,
+                JmsClientFactory.defaultSendTimeoutMs(), JmsClientFactory.defaultCloseTimeoutMs());
+    }
+
+    public JmsSupplier(String url, long initialDelayMs, double backoff, long maxDelayMs, int maxRedeliveries,
+                       int sendTimeoutMs, int closeTimeoutMs) {
         this.url = url;
         this.redeliveryInitialDelayMs = initialDelayMs;
         this.redeliveryBackoff = backoff;
         this.redeliveryMaxDelayMs = maxDelayMs;
         this.redeliveryMax = maxRedeliveries;
+        this.sendTimeoutMs = sendTimeoutMs;
+        this.closeTimeoutMs = closeTimeoutMs;
     }
 
     public String url() {
@@ -50,37 +60,57 @@ public class JmsSupplier {
     public synchronized Connection connection() throws JMSException {
         if (connection == null) {
             log.info("Connecting to ActiveMQ at {}", url);
-            connection = JmsClientFactory.createConnection(url, redeliveryInitialDelayMs, redeliveryBackoff,
-                    redeliveryMaxDelayMs, redeliveryMax);
+            connection = openDedicatedConnection();
         }
         return connection;
     }
 
+    /**
+     * Opens a dedicated JMS {@link Connection} for an individual consumer loop so that one consumer
+     * resetting or reconnecting cannot tear down sibling consumers or producer sessions.
+     */
+    public Connection openDedicatedConnection() throws JMSException {
+        return JmsClientFactory.createConnection(url, redeliveryInitialDelayMs, redeliveryBackoff,
+                redeliveryMaxDelayMs, redeliveryMax, sendTimeoutMs, closeTimeoutMs);
+    }
+
     public synchronized void reset() {
-        if (connection != null) {
-            try {
-                connection.close();
-            } catch (Exception ignored) {
-                // already broken
-            }
+        resetIfMatches(connection);
+    }
+
+    public synchronized void resetIfMatches(Connection failedConnection) {
+        if (connection != null && (failedConnection == null || connection == failedConnection)) {
+            closeQuietly(connection);
             connection = null;
         }
     }
 
+    public static void closeQuietly(Connection conn) {
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (Exception ignored) {
+                // already broken
+            }
+        }
+    }
+
     public boolean isAvailable() {
+        Connection conn = null;
         try {
-            connection();
+            conn = connection();
             return true;
         } catch (Exception e) {
-            reset();
+            resetIfMatches(conn);
             return false;
         }
     }
 
     public Sender sender() {
         return (queue, payload, persistent) -> {
+            Connection conn = null;
             try {
-                Connection conn = connection();
+                conn = connection();
                 try (Session session = conn.createSession(false, Session.AUTO_ACKNOWLEDGE)) {
                     Destination destination = session.createQueue(queue);
                     try (MessageProducer producer = session.createProducer(destination)) {
@@ -90,7 +120,7 @@ public class JmsSupplier {
                     }
                 }
             } catch (JMSException e) {
-                reset();
+                resetIfMatches(conn);
                 throw e;
             }
         };

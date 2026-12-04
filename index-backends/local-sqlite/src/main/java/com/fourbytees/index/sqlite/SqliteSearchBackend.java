@@ -18,6 +18,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -167,8 +168,9 @@ public class SqliteSearchBackend implements SearchBackend {
             return new SearchResult(Collections.emptyList(), 0);
         }
         String authorPattern = authorFilter != null && !authorFilter.isBlank()
-                ? "%" + escapeLikeLiteral(authorFilter.trim().toLowerCase()) + "%" : null;
-        String lang = languageFilter != null && !languageFilter.isBlank() ? languageFilter.trim().toLowerCase() : null;
+                ? "%" + escapeLikeLiteral(authorFilter.trim().toLowerCase(Locale.ROOT)) + "%" : null;
+        String lang = languageFilter != null && !languageFilter.isBlank()
+                ? languageFilter.trim().toLowerCase(Locale.ROOT) : null;
 
         return withConnection(conn -> {
             List<Book> books = new ArrayList<>();

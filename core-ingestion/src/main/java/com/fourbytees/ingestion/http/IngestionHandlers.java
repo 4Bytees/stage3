@@ -1,18 +1,23 @@
 package com.fourbytees.ingestion.http;
 
+import com.fourbytees.common.http.ApiErrors;
 import com.fourbytees.common.model.CrawlTask;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.ingestion.outbox.OutboxService;
 import com.fourbytees.ingestion.queue.CrawlTaskQueue;
 import com.google.gson.Gson;
 import io.javalin.http.Context;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 public class IngestionHandlers {
+    private static final Logger log = LoggerFactory.getLogger(IngestionHandlers.class);
     private static final long DEFAULT_WAIT_MS = 30_000L;
 
     private final CrawlTaskQueue queue;
@@ -33,9 +38,14 @@ public class IngestionHandlers {
         ctx.status(status).contentType("application/json").result(gson.toJson(body));
     }
 
+    private void handleFailure(Context ctx, String operation, Throwable failure) {
+        log.error("Failure while executing {}", operation, failure);
+        json(ctx, ApiErrors.statusForFailure(failure), ApiErrors.bodyForFailure(failure));
+    }
+
     private boolean roleOff(Context ctx) {
         if (roleEnabled.getAsBoolean()) return false;
-        json(ctx, 503, Map.of("error", "Service Unavailable", "message", "Role 'crawl' is not enabled on this node."));
+        json(ctx, 503, ApiErrors.serviceUnavailable("Role 'crawl' is not enabled on this node."));
         return true;
     }
 
@@ -52,44 +62,87 @@ public class IngestionHandlers {
         if (roleOff(ctx)) return;
         Integer bookId = parseId(ctx.pathParam("id"));
         if (bookId == null) {
-            json(ctx, 400, Map.of("error", "Bad Request", "message", "Invalid book ID format."));
+            json(ctx, 400, ApiErrors.badRequest("Invalid book ID format."));
             return;
         }
-        if (documents.exists(bookId)) {
-            outbox.publish(bookId);   // no-op when already published; repairs a missed publication
-            json(ctx, 200, Map.of("book_id", bookId, "status", "already_downloaded"));
-            return;
-        }
-        CrawlTaskQueue.EnqueueResult enqueued = queue.enqueue(bookId);
-        long waitMs = waitMillis(ctx.queryParam("wait"));
-        if (waitMs <= 0) {
-            json(ctx, 202, queuedBody(bookId, enqueued));
-            return;
-        }
-        long deadline = System.currentTimeMillis() + waitMs;
-        while (System.currentTimeMillis() < deadline) {
-            Optional<CrawlTask> task = queue.get(bookId);
+        try {
             if (documents.exists(bookId)) {
-                json(ctx, 200, Map.of("book_id", bookId, "status", "downloaded", "path", "document:" + bookId));
-                return;
-            }
-            if (task.isPresent() && task.get().status() == CrawlTask.Status.FAILED) {
-                String error = String.valueOf(task.get().error());
-                if (error.contains("HTTP 404")) {
-                    json(ctx, 404, Map.of("book_id", bookId, "status", "FAILED_404"));
+                boolean published = outbox.publish(bookId);
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("book_id", bookId);
+                body.put("published", published);
+                if (published) {
+                    body.put("status", "already_downloaded");
+                    json(ctx, 200, body);
                 } else {
-                    json(ctx, 500, Map.of("error", error));
+                    body.put("status", "publish_pending");
+                    body.put("message", "Document is stored, but event publication to broker failed; outbox will retry.");
+                    json(ctx, 503, body);
                 }
                 return;
             }
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
+            CrawlTaskQueue.EnqueueResult enqueued = queue.enqueue(bookId);
+            long waitMs = waitMillis(ctx.queryParam("wait"));
+            if (waitMs <= 0) {
+                json(ctx, 202, queuedBody(bookId, enqueued));
+                return;
             }
+            long deadline = System.currentTimeMillis() + waitMs;
+            while (System.currentTimeMillis() < deadline) {
+                Optional<CrawlTask> task = queue.get(bookId);
+                if (documents.exists(bookId)) {
+                    boolean published = documents.isPublished(bookId) || outbox.publish(bookId);
+                    if (published) {
+                        Map<String, Object> body = new LinkedHashMap<>();
+                        body.put("book_id", bookId);
+                        body.put("status", "downloaded");
+                        body.put("published", true);
+                        body.put("path", "document:" + bookId);
+                        json(ctx, 200, body);
+                        return;
+                    }
+                    if (task.isPresent() && task.get().status() == CrawlTask.Status.DONE) {
+                        Map<String, Object> body = new LinkedHashMap<>();
+                        body.put("book_id", bookId);
+                        body.put("status", "publish_pending");
+                        body.put("published", false);
+                        body.put("path", "document:" + bookId);
+                        body.put("message", "Document downloaded, but event publication to broker failed; outbox will retry.");
+                        json(ctx, 503, body);
+                        return;
+                    }
+                }
+                if (task.isPresent() && task.get().status() == CrawlTask.Status.FAILED) {
+                    String error = String.valueOf(task.get().error());
+                    if (error.contains("HTTP 404")) {
+                        json(ctx, 404, Map.of("book_id", bookId, "status", "FAILED_404"));
+                    } else {
+                        log.error("Crawl task failed for book {}: {}", bookId, error);
+                        json(ctx, 500, ApiErrors.internalServerError());
+                    }
+                    return;
+                }
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (documents.exists(bookId) && !documents.isPublished(bookId)) {
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("book_id", bookId);
+                body.put("status", "publish_pending");
+                body.put("published", false);
+                body.put("path", "document:" + bookId);
+                body.put("message", "Document downloaded, but event publication to broker is still pending.");
+                json(ctx, 503, body);
+                return;
+            }
+            json(ctx, 202, queuedBody(bookId, enqueued));
+        } catch (RuntimeException e) {
+            handleFailure(ctx, "POST /ingest/" + bookId, e);
         }
-        json(ctx, 202, queuedBody(bookId, enqueued));
     }
 
     private static long waitMillis(String raw) {
@@ -114,32 +167,40 @@ public class IngestionHandlers {
         if (roleOff(ctx)) return;
         Integer bookId = parseId(ctx.pathParam("id"));
         if (bookId == null) {
-            json(ctx, 400, Map.of("error", "Bad Request", "message", "Invalid book ID format."));
+            json(ctx, 400, ApiErrors.badRequest("Invalid book ID format."));
             return;
         }
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("book_id", bookId);
-        if (documents.exists(bookId)) {
-            body.put("status", "available");
-        } else {
-            Optional<CrawlTask> task = queue.get(bookId);
-            if (task.isEmpty()) {
-                body.put("status", "not_found");
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("book_id", bookId);
+            if (documents.exists(bookId)) {
+                body.put("status", "available");
+                body.put("published", documents.isPublished(bookId));
             } else {
-                body.put("status", task.get().status() == CrawlTask.Status.FAILED ? "failed" : "queued");
-                body.put("task_id", task.get().taskId());
-                body.put("claimed_by", task.get().claimedBy());
-                body.put("attempts", task.get().attempts());
-                if (task.get().error() != null) body.put("error", task.get().error());
+                Optional<CrawlTask> task = queue.get(bookId);
+                if (task.isEmpty()) {
+                    body.put("status", "not_found");
+                } else {
+                    body.put("status", task.get().status() == CrawlTask.Status.FAILED ? "failed" : "queued");
+                    body.put("task_id", task.get().taskId());
+                    body.put("claimed_by", task.get().claimedBy());
+                    body.put("attempts", task.get().attempts());
+                }
             }
+            json(ctx, 200, body);
+        } catch (RuntimeException e) {
+            handleFailure(ctx, "GET /ingest/status/" + bookId, e);
         }
-        json(ctx, 200, body);
     }
 
     public void list(Context ctx) {
         if (roleOff(ctx)) return;
-        var ids = documents.listIds();
-        json(ctx, 200, Map.of("count", ids.size(), "books", ids));
+        try {
+            var ids = documents.listIds();
+            json(ctx, 200, Map.of("count", ids.size(), "books", ids));
+        } catch (RuntimeException e) {
+            handleFailure(ctx, "GET /ingest/list", e);
+        }
     }
 
     public void tasks(Context ctx) {
@@ -148,9 +209,9 @@ public class IngestionHandlers {
         String status = ctx.queryParam("status");
         if (status != null && !status.isBlank()) {
             try {
-                filter = CrawlTask.Status.valueOf(status.trim().toUpperCase());
+                filter = CrawlTask.Status.valueOf(status.trim().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
-                json(ctx, 400, Map.of("error", "Bad Request", "message", "Unknown status '" + status + "'."));
+                json(ctx, 400, ApiErrors.badRequest("Unknown status '" + status + "'."));
                 return;
             }
         }
@@ -160,13 +221,17 @@ public class IngestionHandlers {
             try {
                 limit = Math.max(1, Math.min(1000, Integer.parseInt(limitRaw.trim())));
             } catch (NumberFormatException e) {
-                json(ctx, 400, Map.of("error", "Bad Request", "message", "Parameter 'limit' must be an integer."));
+                json(ctx, 400, ApiErrors.badRequest("Parameter 'limit' must be an integer."));
                 return;
             }
         }
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("stats", queue.stats());
-        body.put("tasks", queue.list(filter, limit));
-        json(ctx, 200, body);
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("stats", queue.stats());
+            body.put("tasks", queue.list(filter, limit));
+            json(ctx, 200, body);
+        } catch (RuntimeException e) {
+            handleFailure(ctx, "GET /ingest/tasks", e);
+        }
     }
 }
