@@ -5,7 +5,7 @@
     <parent><groupId>com.fourbytees</groupId><artifactId>stage_3</artifactId><version>1.0.0</version></parent>
     <artifactId>core-search</artifactId>
     <dependencies>
-        <dependency><groupId>com.fourbytees</groupId><artifactId>common</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId></dependency>
         <dependency><groupId>io.javalin</groupId><artifactId>javalin</artifactId></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
     </dependencies>

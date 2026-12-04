@@ -6,6 +6,7 @@ import com.fourbytees.common.spi.IndexBackend;
 import com.fourbytees.common.spi.IndexBackendFactory;
 import com.fourbytees.common.spi.IndexWriter;
 import com.fourbytees.common.spi.SearchBackend;
+import com.fourbytees.common.spi.SnapshotSupport;
 
 import java.nio.file.Path;
 import java.util.Optional;
@@ -39,6 +40,8 @@ public class LocalSqliteBackendFactory implements IndexBackendFactory {
         SnapshotStore snapshotStore = new SnapshotStore(snapshotDir);
         SnapshotSyncService syncService = new SnapshotSyncService(store, reader, snapshotUrlTemplate);
         LocalSqliteExtras extras = new LocalSqliteExtras(path, snapshotStore, syncService, reader);
+        SqliteSnapshotBootstrapper snapshotSupport = new SqliteSnapshotBootstrapper(
+                path, snapshotStore, syncService, reader, context.coordination());
 
         return new IndexBackend() {
             @Override public String name() { return NAME; }
@@ -46,7 +49,13 @@ public class LocalSqliteBackendFactory implements IndexBackendFactory {
             @Override public SearchBackend reader() { return reader; }
             @Override
             public Optional<Object> extension(Class<?> type) {
-                if (type != null && type.isInstance(extras)) {
+                if (type == null) {
+                    return Optional.empty();
+                }
+                if (type.isInstance(snapshotSupport)) {
+                    return Optional.of(snapshotSupport);
+                }
+                if (type.isInstance(extras)) {
                     return Optional.of(extras);
                 }
                 return Optional.empty();

@@ -1,6 +1,5 @@
 package com.fourbytees.worker;
 
-import com.fourbytees.common.config.Env;
 import com.fourbytees.common.constants.SystemConstants;
 import com.fourbytees.common.jms.JmsSupplier;
 import com.fourbytees.common.model.CrawlTask;
@@ -13,12 +12,9 @@ import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.IndexBackend;
 import com.fourbytees.common.spi.IndexBackendFactory;
-import com.fourbytees.common.spi.KeyValueStore;
+import com.fourbytees.common.spi.SnapshotSupport;
 import com.fourbytees.common.store.FileDocumentStore;
 import com.fourbytees.common.store.KvDocumentStore;
-import com.fourbytees.index.sqlite.LocalSqliteBackendFactory;
-import com.fourbytees.index.sqlite.SnapshotStore;
-import com.fourbytees.index.sqlite.SnapshotSyncService;
 import com.fourbytees.indexing.config.IndexingConfig;
 import com.fourbytees.indexing.messaging.BookDownloadedHandler;
 import com.fourbytees.indexing.role.IndexRole;
@@ -40,6 +36,9 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.util.ServiceLoader;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class WorkerApp {
@@ -50,6 +49,7 @@ public final class WorkerApp {
     private final Coordination coordination;
     private final JmsSupplier jms;
     private final IndexBackend backend;
+    private final SnapshotSupport snapshotSupport;
     private final RoleManager roles;
     private final TaskLedger ledger;
     private final CrawlTaskQueue queue;
@@ -60,13 +60,10 @@ public final class WorkerApp {
     private final CrawlRole crawlRole;
     private final IndexRole indexRole;
     private final OutboxService outbox;
-    private final SnapshotStore snapshotStore;
     private final AtomicLong lastFreshnessMs = new AtomicLong(-1L);
     private final ConsulServiceRegistrar consulRegistrar;
     private boolean consulRegistered;
-    private final long publishIntervalMs;
-    private final KeyValueStore<String, String> indexMetaRef;
-    private java.util.concurrent.ScheduledExecutorService publishLoop;
+    private ScheduledExecutorService publishLoop;
     private Javalin javalin;
 
     public WorkerApp(WorkerConfig config, NodeIdentity identity, Coordination coordination, Object clusterHandle,
@@ -86,19 +83,14 @@ public final class WorkerApp {
         this.ledger = new TaskLedger(identity, coordination.<String, LedgerEntry>map(SystemConstants.MAP_TASK_LEDGER));
         this.documents = createDocumentStore();
         this.backend = createBackend(clusterHandle);
-
-        LocalSqliteBackendFactory.LocalSqliteExtras sqliteExtras = backend
-                .extension(LocalSqliteBackendFactory.LocalSqliteExtras.class)
-                .map(LocalSqliteBackendFactory.LocalSqliteExtras.class::cast)
+        this.snapshotSupport = backend.extension(SnapshotSupport.class)
+                .map(SnapshotSupport.class::cast)
                 .orElse(null);
-        this.snapshotStore = sqliteExtras != null ? sqliteExtras.snapshotStore() : null;
-
-        KeyValueStore<String, String> indexMeta = coordination.map(SystemConstants.MAP_INDEX_META);
 
         var bookState = coordination.<Integer, String>map(SystemConstants.MAP_BOOK_STATE);
         this.queue = new CrawlTaskQueue(coordination.<Integer, CrawlTask>map(SystemConstants.MAP_CRAWL_TASKS),
                 config.crawlLeaseMs, config.crawlMaxAttempts);
-        OutboxService outbox = new OutboxService(documents, bookState,
+        this.outbox = new OutboxService(documents, bookState,
                 coordination.keyedLock(SystemConstants.LOCKS_PUBLISH), jms.sender(),
                 effectiveWorkerId(), effectiveNodeHost());
         this.crawlRole = new CrawlRole(identity, queue, bookSource, documents, outbox, ledger,
@@ -112,81 +104,30 @@ public final class WorkerApp {
         this.orchestrator = new IndexingOrchestrator(indexingConfig, coordination, documents, backend.writer(),
                 publisher, ledger, identity.nodeId());
 
-        String dbPath = sqliteExtras != null ? sqliteExtras.dbPath() : null;
-        final SnapshotStore store = this.snapshotStore;
-        final String publicUrl = config.snapshotBaseUrl();
-
-        // Publisher side (runs inside IndexRebuilder, under the writer lock, BEFORE the version counter moves):
-        // build metadata_vN.db -> announce it (url|sha256|size) -> publish "snapshot version" N.
-        IndexRebuilder.SnapshotPublisher snapshotPublisher = (version, sourceDbPath, publishedAtMs) -> {
-            if (store == null || sqliteExtras == null) return;
-            store.publishSnapshot(version, sourceDbPath);
-            store.retainLatest(5);
-            String sha = store.sha256Of(version).orElse("");
-            indexMeta.put(SystemConstants.SNAPSHOT_ANNOUNCE_PREFIX + version,
-                    publicUrl + "/internal/snapshot/" + version + "|" + sha + "|" + store.size(version));
-            indexMeta.put(SystemConstants.SNAPSHOT_PUBLISHED_AT_PREFIX + version, String.valueOf(publishedAtMs));
-            indexMeta.put(SystemConstants.INDEX_SNAPSHOT_VERSION_KEY, String.valueOf(version));
-            // this node's file is exactly that snapshot, so it already serves version N
-            sqliteExtras.sqliteReader().markServedVersion(version);
-        };
+        String sourcePath = snapshotSupport != null ? snapshotSupport.sourcePath() : null;
+        String publicUrl = config.snapshotBaseUrl();
+        IndexRebuilder.SnapshotPublisher snapshotPublisher = snapshotSupport == null
+                ? null
+                : (version, path, publishedAtMs) -> snapshotSupport.publishSnapshot(version, path, publishedAtMs, publicUrl);
 
         this.rebuilder = new IndexRebuilder(backend.writer(), coordination, orchestrator, indexingConfig.workerThreads,
                 indexingConfig.writerLockLeaseMs, indexingConfig.rebuildLockLeaseMs, ledger,
-                dbPath, snapshotPublisher);
+                sourcePath, snapshotPublisher);
         BookDownloadedHandler handler = new BookDownloadedHandler(orchestrator,
                 coordination.<Integer, Integer>map(SystemConstants.MAP_BOOK_RETRIES), bookState, indexingConfig,
                 effectiveWorkerId(), effectiveNodeHost());
         this.indexRole = new IndexRole(indexingConfig, jms, handler, orchestrator);
 
-        // Consumer side: resolve where to download version N from, via the announcement in Hazelcast.
-        if (sqliteExtras != null) {
-            sqliteExtras.snapshotSyncService().setResolver(v -> {
-                String raw = indexMeta.get(SystemConstants.SNAPSHOT_ANNOUNCE_PREFIX + v);
-                if (raw == null) return null;
-                String[] p = raw.split("\\|", -1);
-                try {
-                    return new SnapshotSyncService.Announcement(p[0],
-                            p.length > 1 && !p[1].isBlank() ? p[1] : null,
-                            p.length > 2 ? Long.parseLong(p[2]) : -1L);
-                } catch (RuntimeException e) {
-                    return null;
-                }
-            });
-        }
-
-        Runnable syncTask = sqliteExtras == null ? null : () -> {
-            long target = snapshotVersion(indexMeta);
-            long served = backend.reader().servedVersion();
-            if (target > served && sqliteExtras.snapshotSyncService().syncToVersion(target)) {
-                long appliedAt = sqliteExtras.sqliteReader().lastAppliedAtEpochMs();
-                String rawPublishedAt = indexMeta.get(SystemConstants.SNAPSHOT_PUBLISHED_AT_PREFIX + target);
-                if (rawPublishedAt != null && appliedAt > 0) {
-                    try {
-                        // NOTE: compares clocks of two machines; report the clock skew in the benchmark notes.
-                        long freshness = Math.max(0L, appliedAt - Long.parseLong(rawPublishedAt));
-                        lastFreshnessMs.set(freshness);
-                        log.info("FRESHNESS version={} node={} ms={}", target, identity.nodeId(), freshness);
-                    } catch (NumberFormatException ignored) {
-                        // ignore malformed timestamp
-                    }
-                }
-            }
-        };
+        Runnable syncTask = snapshotSupport == null
+                ? null
+                : snapshotSupport.createSyncTask(identity.nodeId(), lastFreshnessMs);
         this.searchRole = new SearchRole(syncTask, 1000L);
-
-        // Optional automatic publisher: every PUBLISH_INTERVAL_MS, if books were indexed since the last snapshot,
-        // rebuild + publish. The rebuild lock guarantees a single publisher in the whole cluster.
-        this.publishIntervalMs = sqliteExtras == null ? 0L : Env.getLong("PUBLISH_INTERVAL_MS", 0L);
-        this.indexMetaRef = indexMeta;
 
         this.roles = new RoleManager(identity.nodeId(),
                 coordination.<String, String>map(SystemConstants.MAP_ROLE_ASSIGNMENTS));
         roles.register(crawlRole);
         roles.register(indexRole);
         roles.register(searchRole);
-
-        this.outbox = outbox;
     }
 
     private DocumentStore createDocumentStore() {
@@ -212,7 +153,7 @@ public final class WorkerApp {
     public void start() {
         javalin = Javalin.create(cfg -> cfg.showJavalinBanner = false);
         new WorkerRoutes(config, identity, coordination, roles, ledger, queue, documents, outbox, orchestrator,
-                rebuilder, backend, searchRole, jms, snapshotStore, lastFreshnessMs).register(javalin);
+                rebuilder, backend, searchRole, jms, snapshotSupport, lastFreshnessMs).register(javalin);
         roles.watchAssignments();
         roles.setRoles(config.initialRoles);
         javalin.start(config.port);
@@ -225,19 +166,12 @@ public final class WorkerApp {
                 effectiveWorkerId(), config.port, roles.activeRoles(), backend.name(), documents.describe());
     }
 
-    private static long snapshotVersion(KeyValueStore<String, String> indexMeta) {
-        String raw = indexMeta.get(SystemConstants.INDEX_SNAPSHOT_VERSION_KEY);
-        if (raw == null) return 0L;
-        try {
-            return Long.parseLong(raw.trim());
-        } catch (NumberFormatException e) {
-            return 0L;
-        }
-    }
-
     private void startPublishLoop() {
-        if (publishIntervalMs <= 0) return;
-        publishLoop = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+        if (snapshotSupport == null || snapshotSupport.autoPublishIntervalMs() <= 0) {
+            return;
+        }
+        long intervalMs = snapshotSupport.autoPublishIntervalMs();
+        publishLoop = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "snapshot-publisher");
             t.setDaemon(true);
             return t;
@@ -245,15 +179,15 @@ public final class WorkerApp {
         publishLoop.scheduleWithFixedDelay(() -> {
             try {
                 if (!roles.isActive(SystemConstants.ROLE_INDEX)) return;
-                if (coordination.indexVersion().current() <= snapshotVersion(indexMetaRef)) return;
+                if (coordination.indexVersion().current() <= snapshotSupport.publishedSnapshotVersion()) return;
                 rebuilder.rebuild();
             } catch (IndexRebuilder.RebuildInProgressException e) {
                 // another node is publishing: fine
             } catch (Exception e) {
                 log.warn("Automatic snapshot publication failed: {}", e.toString());
             }
-        }, publishIntervalMs, publishIntervalMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-        log.info("Automatic snapshot publisher every {} ms", publishIntervalMs);
+        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+        log.info("Automatic snapshot publisher every {} ms", intervalMs);
     }
 
     public void stop() {

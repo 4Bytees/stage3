@@ -5,7 +5,7 @@
     <parent><groupId>com.fourbytees</groupId><artifactId>stage_3</artifactId><version>1.0.0</version><relativePath>../../pom.xml</relativePath></parent>
     <artifactId>index-local-sqlite</artifactId>
     <dependencies>
-        <dependency><groupId>com.fourbytees</groupId><artifactId>common</artifactId></dependency>
+        <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId></dependency>
         <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
     </dependencies>

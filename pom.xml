@@ -10,6 +10,7 @@
     <packaging>pom</packaging>
 
     <modules>
+        <module>common-api</module>
         <module>common</module>
         <module>core-ingestion</module>
         <module>core-indexing</module>
@@ -35,6 +36,8 @@
     <dependencyManagement>
         <dependencies>
             <!-- Internal modules -->
+            <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>com.fourbytees</groupId><artifactId>common-api</artifactId><version>${project.version}</version><type>test-jar</type><scope>test</scope></dependency>
             <dependency><groupId>com.fourbytees</groupId><artifactId>common</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>com.fourbytees</groupId><artifactId>core-ingestion</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>com.fourbytees</groupId><artifactId>core-indexing</artifactId><version>${project.version}</version></dependency>
