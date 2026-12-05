@@ -51,7 +51,7 @@ public final class HazelcastIndexDiagnostics implements ClusterDiagnosticsSuppor
         this.store = store;
         this.config = config;
         this.metrics = new HazelcastMetricsRegistry();
-        this.partitionListener = new HazelcastPartitionListener(nodeId, hazelcast, config);
+        this.partitionListener = new HazelcastPartitionListener(nodeId, hazelcast, config, store::rebuildEpoch);
         this.readinessEvaluator = new HazelcastReadinessEvaluator(hazelcast, config, partitionListener);
         this.topologyInspector = new HazelcastTopologyInspector(hazelcast, config);
     }

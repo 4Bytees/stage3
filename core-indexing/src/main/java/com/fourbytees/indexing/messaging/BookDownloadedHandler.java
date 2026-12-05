@@ -55,6 +55,9 @@ public class BookDownloadedHandler {
             }
             bookId = event.getBook_id();
             eventId = event.getEvent_id();
+            if (bookId <= 0) {
+                return poison(bookId, "invalid book_id: " + bookId);
+            }
             log.info("JMS index task started worker_id={} node_host={} book_id={} event_id={}",
                     workerId, nodeHost, bookId, eventId);
             IndexingResult result = orchestrator.indexDownloadedBook(bookId);
@@ -66,9 +69,7 @@ public class BookDownloadedHandler {
                     return new Decision(Action.ACK, bookId, null);
                 }
                 default -> {
-                    log.info("JMS index task deferred worker_id={} node_host={} book_id={} event_id={} result={}",
-                            workerId, nodeHost, bookId, eventId, result);
-                    return new Decision(Action.RECOVER, bookId, null);
+                    return deferred(bookId, eventId, result);
                 }
             }
         } catch (com.google.gson.JsonParseException e) {
@@ -78,6 +79,31 @@ public class BookDownloadedHandler {
                     workerId, nodeHost, bookId, eventId, e);
             return failure(bookId, e);
         }
+    }
+
+    private Decision deferred(int bookId, String eventId, IndexingResult result) {
+        String currentState = bookState.get(bookId);
+        if (SystemConstants.STATE_FAILED.equals(currentState)) {
+            retries.remove(bookId);
+            log.warn("Book {} is permanently FAILED; routing deferred message {} to DLQ.", bookId, eventId);
+            return new Decision(Action.DEAD_LETTER, bookId, dlq(bookId, "book already in FAILED state", 0));
+        }
+        int limit = SystemConstants.STATE_INDEXING.equals(currentState)
+                ? Math.max(config.maxRetries, config.maxRetries * 3)
+                : Math.max(1, config.maxRetries);
+        Integer previous = retries.get(bookId);
+        int attempts = (previous == null ? 0 : previous) + 1;
+        retries.put(bookId, attempts);
+        if (attempts >= limit) {
+            retries.remove(bookId);
+            log.warn("Book {} remained unclaimable (state={}) after {} deferred attempts. Routing to DLQ.",
+                    bookId, currentState, attempts);
+            return new Decision(Action.DEAD_LETTER, bookId,
+                    dlq(bookId, "exceeded deferred retry limit in state " + currentState, attempts));
+        }
+        log.info("JMS index task deferred worker_id={} node_host={} book_id={} event_id={} result={} attempt={}/{}",
+                workerId, nodeHost, bookId, eventId, result, attempts, limit);
+        return new Decision(Action.RECOVER, bookId, null);
     }
 
     private Decision failure(int bookId, Exception e) {

@@ -84,6 +84,7 @@ public class HazelcastIndexBackendFactory implements IndexBackendFactory {
             @Override
             public void close() {
                 reader.close();
+                writer.close();
                 diagnostics.close();
             }
         };

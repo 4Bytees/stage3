@@ -146,7 +146,7 @@ public final class WorkerApp {
         if ("file".equalsIgnoreCase(config.documentStore)) {
             return new FileDocumentStore(Path.of(config.datalakePath));
         }
-        return new KvDocumentStore(coordination.<Integer, DocumentRecord>map(SystemConstants.MAP_DOCUMENTS),
+        return new KvDocumentStore(coordination,
                 "hazelcast-imap (RAM, synchronous backups; documents are lost if every replica stops)");
     }
 

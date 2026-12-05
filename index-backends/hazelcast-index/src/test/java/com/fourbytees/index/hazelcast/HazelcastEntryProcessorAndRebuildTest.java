@@ -283,4 +283,114 @@ class HazelcastEntryProcessorAndRebuildTest {
             assertEquals(1, reader.search("recovered", null, null, null, 0, 10).total());
         }
     }
+
+    @Test
+    void rebuildOnOneNodeClearsCriticalPartitionLossAcrossAllClusterPeers() throws Exception {
+        try (HazelcastTestCluster cluster = new HazelcastTestCluster(2, 1)) {
+            HazelcastIndexWriter writerNode0 = cluster.writer(0);
+            SearchBackend readerNode0 = cluster.backends.get(0).reader();
+            SearchBackend readerNode1 = cluster.backends.get(1).reader();
+            HazelcastIndexDiagnostics diag0 = cluster.diagnostics(0);
+            HazelcastIndexDiagnostics diag1 = cluster.diagnostics(1);
+
+            assertTrue(readerNode0.isHealthy());
+            assertTrue(readerNode1.isHealthy());
+
+            // Simulate critical partition loss observed by both cluster members
+            diag0.handlePartitionLost(11, 1, false, "peer-loss");
+            diag1.handlePartitionLost(11, 1, false, "peer-loss");
+            assertFalse(readerNode0.isHealthy());
+            assertFalse(readerNode1.isHealthy());
+
+            // Clean rebuild executed ONLY on node 0 must restore readiness on node 1 too via global rebuild-epoch
+            RebuildSession session = writerNode0.beginRebuild();
+            session.saveBookIndex(
+                    new BookMetadata(701, "Cluster Recovered", "Author", "es", 2025),
+                    BodyTokenizer.tokenize("clusterrecovered").postings()
+            );
+            session.commit();
+
+            assertEquals(0L, diag0.criticalPartitionLostCount());
+            assertEquals(0L, diag1.criticalPartitionLostCount());
+            assertTrue(readerNode0.isHealthy(), "coordinator node must recover readiness");
+            assertTrue(readerNode1.isHealthy(), "peer search node must recover readiness automatically via global rebuild epoch");
+            assertEquals(1, readerNode1.search("clusterrecovered", null, null, null, 0, 10).total());
+        }
+    }
+
+    @Test
+    void deferredGenerationSwapKeepsConcurrentReadersCleanAndFacetRollbackPreventsDrift() throws Exception {
+        try (HazelcastTestCluster cluster = new HazelcastTestCluster(1, 1)) {
+            HazelcastIndexStore store = cluster.store(0);
+            HazelcastIndexDiagnostics diag = cluster.diagnostics(0);
+            SearchBackend reader = cluster.backends.get(0).reader();
+
+            // Verify facet rollback on simulated booksMap commit failure + idempotent retry
+            try (HazelcastIndexWriter writer = new HazelcastIndexWriter("node-1", store, diag, 300L)) {
+                writer.saveBookIndex(
+                        new BookMetadata(1, "Base", "Alice", "en", 1990),
+                        BodyTokenizer.tokenize("stellar orbit").postings()
+                );
+                long gen = store.activeGeneration();
+                IMap<String, Integer> langs = store.languagesMap(gen);
+                IMap<Integer, Integer> years = store.yearsMap(gen);
+                assertEquals(1, langs.get("en"));
+                assertEquals(1, years.get(1990));
+
+                // Simulate failure right when committing booksMap metadata: facet deltas MUST roll back cleanly
+                StoredBook prev = store.booksMap(gen).get(1);
+                BookMetadata updated = new BookMetadata(1, "Updated", "Alice", "fr", 2001);
+                assertThrows(RuntimeException.class, () ->
+                        HazelcastIndexWriter.applyFacetsWithRollback(langs, years, prev, updated, () -> {
+                            throw new RuntimeException("simulated booksMap write failure");
+                        }));
+                assertEquals(1, langs.get("en"), "rollback must restore previous language refcount");
+                assertNull(langs.get("fr"), "rollback must remove incremented new language refcount");
+                assertEquals(1, years.get(1990), "rollback must restore previous year refcount");
+                assertNull(years.get(2001), "rollback must remove incremented new year refcount");
+
+                // Subsequent retry succeeds cleanly with exact facets
+                writer.saveBookIndex(updated, BodyTokenizer.tokenize("stellar comet").postings());
+                assertEquals(List.of("fr"), reader.availableLanguages());
+                assertEquals(List.of(2001), reader.availableYears());
+
+                // Concurrent readers during multiple generation swaps must encounter zero errors and zero empty facets
+                java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+                java.util.concurrent.atomic.AtomicReference<Throwable> readerError = new java.util.concurrent.atomic.AtomicReference<>();
+                ExecutorService readers = Executors.newFixedThreadPool(4);
+                List<Future<?>> futures = new ArrayList<>();
+                for (int r = 0; r < 4; r++) {
+                    futures.add(readers.submit(() -> {
+                        try {
+                            while (!stop.get()) {
+                                SearchResult sr = reader.search("stellar", null, null, null, 0, 10);
+                                assertEquals(1, sr.total());
+                                assertTrue(reader.getBookById(1).isPresent());
+                                assertEquals(List.of("fr"), reader.availableLanguages());
+                                assertEquals(List.of(2001), reader.availableYears());
+                            }
+                        } catch (Throwable t) {
+                            readerError.compareAndSet(null, t);
+                        }
+                    }));
+                }
+
+                try {
+                    for (int cycle = 0; cycle < 3; cycle++) {
+                        RebuildSession s = writer.beginRebuild();
+                        s.saveBookIndex(updated, BodyTokenizer.tokenize("stellar comet").postings());
+                        s.commit();
+                        Thread.sleep(50L);
+                    }
+                } finally {
+                    stop.set(true);
+                    for (Future<?> f : futures) {
+                        f.get(5, TimeUnit.SECONDS);
+                    }
+                    readers.shutdownNow();
+                }
+                assertNull(readerError.get(), "concurrent readers must not fail during generation swap: " + readerError.get());
+            }
+        }
+    }
 }

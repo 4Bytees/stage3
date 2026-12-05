@@ -1,6 +1,9 @@
 package com.fourbytees.common.store;
 
+import com.fourbytees.common.constants.SystemConstants;
+import com.fourbytees.common.coord.memory.InMemoryStore;
 import com.fourbytees.common.model.DocumentRecord;
+import com.fourbytees.common.spi.Coordination;
 import com.fourbytees.common.spi.DocumentStore;
 import com.fourbytees.common.spi.KeyValueStore;
 
@@ -11,17 +14,35 @@ import java.util.Optional;
 
 public class KvDocumentStore implements DocumentStore {
     private final KeyValueStore<Integer, DocumentRecord> store;
+    private final KeyValueStore<Integer, Boolean> unpublishedIds;
     private final String description;
 
     public KvDocumentStore(KeyValueStore<Integer, DocumentRecord> store, String description) {
+        this(store, new InMemoryStore<>(), description);
+    }
+
+    public KvDocumentStore(Coordination coordination, String description) {
+        this(coordination.map(SystemConstants.MAP_DOCUMENTS),
+                coordination.map(SystemConstants.MAP_UNPUBLISHED_DOCS),
+                description);
+    }
+
+    public KvDocumentStore(KeyValueStore<Integer, DocumentRecord> store,
+                           KeyValueStore<Integer, Boolean> unpublishedIds,
+                           String description) {
         this.store = store;
+        this.unpublishedIds = unpublishedIds;
         this.description = description;
     }
 
     @Override
     public boolean saveIfAbsent(int bookId, String header, String body, String storedBy) {
         DocumentRecord record = new DocumentRecord(bookId, header, body, System.currentTimeMillis(), storedBy, false);
-        return store.putIfAbsent(bookId, record) == null;
+        if (store.putIfAbsent(bookId, record) == null) {
+            unpublishedIds.put(bookId, Boolean.TRUE);
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -51,10 +72,16 @@ public class KvDocumentStore implements DocumentStore {
     public void markPublished(int bookId) {
         while (true) {
             DocumentRecord current = store.get(bookId);
-            if (current == null || current.published()) {
+            if (current == null) {
+                unpublishedIds.remove(bookId);
+                return;
+            }
+            if (current.published()) {
+                unpublishedIds.remove(bookId);
                 return;
             }
             if (store.replace(bookId, current, current.asPublished())) {
+                unpublishedIds.remove(bookId);
                 return;
             }
         }
@@ -62,12 +89,7 @@ public class KvDocumentStore implements DocumentStore {
 
     @Override
     public List<Integer> listUnpublishedIds() {
-        List<Integer> ids = new ArrayList<>();
-        for (DocumentRecord record : store.values()) {
-            if (!record.published()) {
-                ids.add(record.bookId());
-            }
-        }
+        List<Integer> ids = new ArrayList<>(unpublishedIds.keys());
         Collections.sort(ids);
         return ids;
     }
