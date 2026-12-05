@@ -27,14 +27,32 @@ final class SearchLoadRunner {
 
     WindowResult runWindow(String gatewayUrl, int concurrency, int durationSeconds, int warmupSeconds,
                            String query, String runId, int repetition) throws Exception {
-        String searchUrl = DevopsHttp.stripTrailingSlash(gatewayUrl) + "/search?q=" + DevopsHttp.encodeParam(query);
+        return runWindow(gatewayUrl, concurrency, durationSeconds, warmupSeconds, List.of(query), runId, repetition);
+    }
+
+    WindowResult runWindow(String gatewayUrl, int concurrency, int durationSeconds, int warmupSeconds,
+                           List<String> queries, String runId, int repetition) throws Exception {
+        if (queries == null || queries.isEmpty()) {
+            throw new IllegalArgumentException("At least one search query is required");
+        }
+        List<String> normalizedQueries = queries.stream()
+                .filter(q -> q != null && !q.isBlank())
+                .map(String::trim)
+                .toList();
+        if (normalizedQueries.isEmpty()) {
+            throw new IllegalArgumentException("At least one non-blank search query is required");
+        }
+        String baseUrl = DevopsHttp.stripTrailingSlash(gatewayUrl);
+        List<String> searchUrls = normalizedQueries.stream()
+                .map(q -> baseUrl + "/search?q=" + DevopsHttp.encodeParam(q))
+                .toList();
 
         // Concurrent time-based warm-up across all worker threads (warms JIT, pools, and Nginx upstreams)
         int warmupRequests = 0;
         int warmupErrors = 0;
         if (warmupSeconds > 0) {
             List<Map<String, Object>> warmupObs = executeConcurrentLoop(
-                    searchUrl, concurrency, warmupSeconds, runId, repetition, false);
+                    normalizedQueries, searchUrls, concurrency, warmupSeconds, runId, repetition, false);
             warmupRequests = warmupObs.size();
             for (Map<String, Object> row : warmupObs) {
                 if (!Integer.valueOf(200).equals(row.get("http_status"))) {
@@ -45,7 +63,7 @@ final class SearchLoadRunner {
 
         long startedNanos = System.nanoTime();
         List<Map<String, Object>> observations = executeConcurrentLoop(
-                searchUrl, concurrency, durationSeconds, runId, repetition, true);
+                normalizedQueries, searchUrls, concurrency, durationSeconds, runId, repetition, true);
         double elapsedSeconds = Math.max(0.001, (System.nanoTime() - startedNanos) / 1_000_000_000.0);
 
         List<Double> latencies = new ArrayList<>(observations.size());
@@ -65,6 +83,7 @@ final class SearchLoadRunner {
         summary.put("run_id", runId);
         summary.put("repetition", repetition);
         summary.put("concurrency", concurrency);
+        summary.put("query_count", normalizedQueries.size());
         summary.put("duration_seconds", StatsCalculator.round3(elapsedSeconds));
         summary.put("warmup_seconds", warmupSeconds);
         summary.put("warmup_requests", warmupRequests);
@@ -115,19 +134,23 @@ final class SearchLoadRunner {
         return out;
     }
 
-    private List<Map<String, Object>> executeConcurrentLoop(String searchUrl, int concurrency, int durationSeconds,
+    private List<Map<String, Object>> executeConcurrentLoop(List<String> queries, List<String> searchUrls,
+                                                            int concurrency, int durationSeconds,
                                                             String runId, int repetition, boolean recordMetadata)
             throws Exception {
         long deadlineNanos = System.nanoTime() + Duration.ofSeconds(durationSeconds).toNanos();
         ExecutorService pool = Executors.newFixedThreadPool(concurrency);
         try {
             List<Future<List<Map<String, Object>>>> futures = new ArrayList<>(concurrency);
+            int queryCount = searchUrls.size();
             for (int workerIdx = 0; workerIdx < concurrency; workerIdx++) {
                 final int threadId = workerIdx;
                 futures.add(pool.submit(() -> {
                     List<Map<String, Object>> own = new ArrayList<>();
+                    long iteration = 0L;
                     while (System.nanoTime() < deadlineNanos) {
-                        DevopsHttp.Response resp = http.get(searchUrl, Duration.ofSeconds(10));
+                        int qIdx = (int) ((threadId + iteration++) % queryCount);
+                        DevopsHttp.Response resp = http.get(searchUrls.get(qIdx), Duration.ofSeconds(10));
                         Map<String, Object> row = new LinkedHashMap<>();
                         if (recordMetadata) {
                             row.put("timestamp", RunArtifacts.utcNow());
@@ -135,6 +158,7 @@ final class SearchLoadRunner {
                             row.put("repetition", repetition);
                             row.put("concurrency", concurrency);
                             row.put("worker_thread", threadId);
+                            row.put("query", queries.get(qIdx));
                         }
                         row.put("http_status", resp.status());
                         row.put("latency_ms", StatsCalculator.round3(resp.latencyMs()));

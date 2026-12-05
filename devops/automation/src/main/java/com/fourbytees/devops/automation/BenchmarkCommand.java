@@ -12,7 +12,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -56,9 +58,11 @@ public final class BenchmarkCommand {
             System.out.println("  --warmup-seconds <n>           Concurrent time-based warm-up seconds (default: 10)");
             System.out.println("  --duration-seconds <n>         Sustained search window duration seconds (default: 60)");
             System.out.println("  --repetitions <n>              Repetitions per concurrency level for 95% CI (default: 3)");
-            System.out.println("  --search-query <term>          Query term for load windows (default: commonterm)");
+            System.out.println("  --search-queries <csv>         Comma-separated query terms rotated across windows (default: varied deterministic set)");
+            System.out.println("  --search-query <term>          Single query term override (backward-compatible alias)");
             System.out.println("  --freshness-timeout-seconds <n> Max freshness wait per probe (default: 120)");
             System.out.println("  --containers <csv>             Local Docker container names for resource sampling");
+            System.out.println("  --host-label <label>           Optional physical host label (writes resources-<label>.csv)");
             System.out.println("  --remote-docker-urls <csv>     Optional remote Docker Engine HTTP URLs");
             System.out.println("  --resource-interval-ms <ms>    Resource polling interval in ms (default: 1000)");
             System.out.println("  --run-id <id>                  Run identifier (default: UTC timestamp)");
@@ -88,9 +92,9 @@ public final class BenchmarkCommand {
         int durationSeconds = parser.getInt("duration-seconds", 60);
         int warmupSeconds = parser.getInt("warmup-seconds", 10);
         int repetitions = parser.getInt("repetitions", 3);
-        String searchQuery = parser.get("search-query", "commonterm");
         int freshnessTimeoutSeconds = parser.getInt("freshness-timeout-seconds", 120);
         List<String> containers = parser.getCsvList("containers", "");
+        String hostLabel = parser.get("host-label", "");
         List<String> remoteDockerUrls = parser.getCsvList("remote-docker-urls", "");
         long sampleIntervalMs = parser.getLong("resource-interval-ms", 1_000L);
         String runId = parser.get("run-id", RunArtifacts.newRunId());
@@ -105,6 +109,7 @@ public final class BenchmarkCommand {
         Path outDir = RunArtifacts.runDir(runsRoot, runId);
         DevopsHttp http = new DevopsHttp();
         DeterministicCorpusGenerator corpus = new DeterministicCorpusGenerator(wordsPerBook, vocabSize, seed);
+        List<String> searchQueries = resolveSearchQueries(parser, corpus);
         SearchLoadRunner loadRunner = new SearchLoadRunner(http);
 
         List<Map<String, Object>> ingestionRows = new ArrayList<>();
@@ -115,9 +120,10 @@ public final class BenchmarkCommand {
         List<Map<String, Object>> searchAggregated;
         List<ResourceSample> resourceSamples;
         Map<String, Object> equivalenceCheck = new LinkedHashMap<>();
+        Map<String, Object> expectedQueryResults = new LinkedHashMap<>();
 
         try (ResourceSampler sampler = new ResourceSampler(
-                containers, remoteDockerUrls, runId, design, scaling, sampleIntervalMs)) {
+                containers, remoteDockerUrls, runId, design, scaling, sampleIntervalMs, hostLabel)) {
             sampler.setPhase("ingestion");
             sampler.start();
 
@@ -218,17 +224,28 @@ public final class BenchmarkCommand {
             }
 
             // Ensure Nginx/Consul gateway has converged before equivalence verification & timed search windows
-            http.waitForGatewaySearch(gatewayUrl, searchQuery, Duration.ofSeconds(20), 1_000L);
+            http.waitForGatewaySearch(gatewayUrl, searchQueries.get(0), Duration.ofSeconds(20), 1_000L);
 
-            // Verify search equivalence before timed load windows (Priority 2)
-            equivalenceCheck = verifySearchEquivalence(http, gatewayUrl, searchQuery, bookIdStart, freshnessCursor - 1);
+            // Verify search equivalence across all benchmark queries before timed load windows (Priority 2)
+            EquivalenceVerification verification = verifySearchEquivalence(
+                    http, gatewayUrl, searchQueries, bookIdStart, freshnessCursor - 1);
+            equivalenceCheck = verification.summary();
+            expectedQueryResults = new LinkedHashMap<>();
+            expectedQueryResults.put("timestamp", RunArtifacts.utcNow());
+            expectedQueryResults.put("run_id", runId);
+            expectedQueryResults.put("design", design);
+            expectedQueryResults.put("scaling_configuration", scaling);
+            expectedQueryResults.put("seed", seed);
+            expectedQueryResults.put("words_per_book", wordsPerBook);
+            expectedQueryResults.put("vocab_size", vocabSize);
+            expectedQueryResults.put("queries", verification.queryResults());
 
             // Sustained search windows with concurrent warm-up & repetitions (Priority 3)
             for (int concurrency : concurrencies) {
                 sampler.setPhase("search_c" + concurrency);
                 for (int rep = 1; rep <= repetitions; rep++) {
                     SearchLoadRunner.WindowResult res = loadRunner.runWindow(
-                            gatewayUrl, concurrency, durationSeconds, warmupSeconds, searchQuery, runId, rep);
+                            gatewayUrl, concurrency, durationSeconds, warmupSeconds, searchQueries, runId, rep);
                     searchSummaries.add(res.summary());
                     searchObservations.addAll(res.observations());
                 }
@@ -250,7 +267,8 @@ public final class BenchmarkCommand {
         parameters.put("duration_seconds", durationSeconds);
         parameters.put("warmup_seconds", warmupSeconds);
         parameters.put("repetitions", repetitions);
-        parameters.put("search_query", searchQuery);
+        parameters.put("search_query", searchQueries.get(0));
+        parameters.put("search_queries", searchQueries);
 
         List<Map<String, Object>> resourceRows = resourceSamples.stream().map(ResourceSample::toRow).toList();
         Map<String, Object> root = new LinkedHashMap<>();
@@ -268,6 +286,7 @@ public final class BenchmarkCommand {
         root.put("resource_samples", resourceRows);
 
         RunArtifacts.writeJson(outDir.resolve("benchmark.json"), root);
+        RunArtifacts.writeJson(outDir.resolve("expected_query_results.json"), expectedQueryResults);
         RunArtifacts.writeCsv(outDir.resolve("ingestion-indexing.csv"), List.of(
                 "timestamp", "run_id", "design", "scaling_configuration", "cumulative_books", "incremental_books",
                 "ingestion_elapsed_seconds", "ingestion_docs_per_second", "index_elapsed_seconds",
@@ -282,7 +301,7 @@ public final class BenchmarkCommand {
                 "timestamp", "run_id", "design", "scaling_configuration", "book_id", "update_duration_ms",
                 "freshness_ms", "search_http_status", "worker_id", "served_version", "found"), freshnessRows);
         RunArtifacts.writeCsv(outDir.resolve("search-summary.csv"), List.of(
-                "timestamp", "run_id", "repetition", "concurrency", "duration_seconds", "warmup_seconds",
+                "timestamp", "run_id", "repetition", "concurrency", "query_count", "duration_seconds", "warmup_seconds",
                 "warmup_requests", "warmup_errors", "requests", "requests_per_second", "mean_ms",
                 "p50_ms", "p95_ms", "p99_ms", "max_ms", "errors"), searchSummaries);
         RunArtifacts.writeCsv(outDir.resolve("search-aggregated.csv"), List.of(
@@ -290,9 +309,10 @@ public final class BenchmarkCommand {
                 "mean_ms", "mean_ms_ci95", "p95_ms_mean", "p95_ms_stddev", "p95_ms_ci95",
                 "p99_ms_mean", "total_errors"), searchAggregated);
         RunArtifacts.writeCsv(outDir.resolve("search-load.csv"), List.of(
-                "timestamp", "run_id", "repetition", "concurrency", "worker_thread",
+                "timestamp", "run_id", "repetition", "concurrency", "worker_thread", "query",
                 "http_status", "latency_ms", "worker_id", "node_host", "served_version", "error"), searchObservations);
-        RunArtifacts.writeCsv(outDir.resolve("resources.csv"), ResourceSample.CSV_COLUMNS, resourceRows);
+        RunArtifacts.writeCsv(outDir.resolve(ResourceSampler.outputFileName(hostLabel)),
+                ResourceSample.CSV_COLUMNS, resourceRows);
         writeMarkdownSummary(outDir.resolve("benchmark.md"), runId, design, scaling,
                 ingestionRows, incrementalRows, searchAggregated);
 
@@ -302,6 +322,21 @@ public final class BenchmarkCommand {
 
     private record IndexStatusSnapshot(int booksIndexed, double sizeMb) {}
     private record FreshnessOutcome(Double freshnessMs, Integer status, String workerId, String servedVersion) {}
+    record EquivalenceVerification(Map<String, Object> summary, List<Map<String, Object>> queryResults) {}
+
+    static List<String> resolveSearchQueries(ArgParser parser, DeterministicCorpusGenerator corpus) {
+        List<String> multi = parser.getCsvList("search-queries", "");
+        if (!multi.isEmpty()) {
+            return List.copyOf(new LinkedHashSet<>(multi));
+        }
+        if (parser.has("search-query")) {
+            String single = parser.get("search-query", "").trim();
+            if (!single.isEmpty()) {
+                return List.of(single);
+            }
+        }
+        return corpus.defaultBenchmarkQueries();
+    }
 
     private static double ingestSequentially(DevopsHttp http, String ingestUrl, List<Integer> ids) throws Exception {
         long t0 = System.nanoTime();
@@ -361,28 +396,130 @@ public final class BenchmarkCommand {
                 last == null ? "" : last.header("X-Served-Version"));
     }
 
-    private static Map<String, Object> verifySearchEquivalence(DevopsHttp http, String gatewayUrl,
-                                                               String commonQuery, int firstBookId, int probeBookId) {
-        DevopsHttp.Response commonResp = http.get(
-                gatewayUrl + "/search?q=" + DevopsHttp.encodeParam(commonQuery) + "&limit=10", Duration.ofSeconds(10));
-        DevopsHttp.Response uniqueResp = http.get(
-                gatewayUrl + "/search?q=" + DevopsHttp.encodeParam(DeterministicCorpusGenerator.uniqueTermFor(firstBookId)),
-                Duration.ofSeconds(10));
-        DevopsHttp.Response probeResp = http.get(
-                gatewayUrl + "/search?q=" + DevopsHttp.encodeParam(DeterministicCorpusGenerator.uniqueTermFor(probeBookId)),
-                Duration.ofSeconds(10));
-        int commonTotal = commonResp.bodyAsMap() != null && commonResp.bodyAsMap().get("total") instanceof Number n
-                ? n.intValue() : 0;
-        boolean firstFound = resultContainsBook(uniqueResp, firstBookId);
-        boolean probeFound = resultContainsBook(probeResp, probeBookId);
+    static EquivalenceVerification verifySearchEquivalence(DevopsHttp http, String gatewayUrl,
+                                                           List<String> searchQueries, int firstBookId, int probeBookId) {
+        String baseUrl = DevopsHttp.stripTrailingSlash(gatewayUrl);
+        String primaryQuery = searchQueries.get(0);
+        String firstUnique = DeterministicCorpusGenerator.uniqueTermFor(firstBookId);
+        String probeUnique = DeterministicCorpusGenerator.uniqueTermFor(probeBookId);
+
+        LinkedHashSet<String> termsToVerify = new LinkedHashSet<>(searchQueries);
+        termsToVerify.add(firstUnique);
+        termsToVerify.add(probeUnique);
+
+        List<Map<String, Object>> queryResults = new ArrayList<>(termsToVerify.size());
+        Map<String, Map<String, Object>> byTerm = new LinkedHashMap<>();
+        boolean allHttp200 = true;
+        boolean anyDuplicates = false;
+
+        for (String term : termsToVerify) {
+            Map<String, Object> record = collectPaginatedQueryResult(http, baseUrl, term);
+            queryResults.add(record);
+            byTerm.put(term, record);
+            if (!Integer.valueOf(200).equals(record.get("http_status"))) {
+                allHttp200 = false;
+            }
+            if (Boolean.TRUE.equals(record.get("duplicate_ids"))) {
+                anyDuplicates = true;
+            }
+        }
+
+        Map<String, Object> primaryRec = byTerm.getOrDefault(primaryQuery, Map.of());
+        int commonTotal = primaryRec.get("total") instanceof Number n ? n.intValue() : 0;
+        boolean firstFound = containsBookId(byTerm.get(firstUnique), firstBookId);
+        boolean probeFound = containsBookId(byTerm.get(probeUnique), probeBookId);
 
         Map<String, Object> eq = new LinkedHashMap<>();
-        eq.put("common_query", commonQuery);
+        eq.put("common_query", primaryQuery);
         eq.put("common_total", commonTotal);
+        eq.put("queries_verified", queryResults.size());
+        eq.put("expected_results_file", "expected_query_results.json");
+        eq.put("all_http_200", allHttp200);
+        eq.put("duplicate_ids_detected", anyDuplicates);
         eq.put("first_book_found", firstFound);
         eq.put("probe_book_found", probeFound);
-        eq.put("passed", commonTotal > 0 && firstFound && probeFound);
-        return eq;
+        eq.put("passed", allHttp200 && !anyDuplicates && commonTotal > 0 && firstFound && probeFound);
+        return new EquivalenceVerification(eq, queryResults);
+    }
+
+    private static Map<String, Object> collectPaginatedQueryResult(DevopsHttp http, String baseUrl, String term) {
+        final int pageSize = 100;
+        final int maxOffset = 100_000;
+        int offset = 0;
+        int total = 0;
+        Integer lastStatus = null;
+        boolean duplicates = false;
+        Set<Integer> seen = new HashSet<>();
+        List<Integer> collected = new ArrayList<>();
+
+        while (offset < maxOffset) {
+            String url = baseUrl + "/search?q=" + DevopsHttp.encodeParam(term)
+                    + "&limit=" + pageSize + "&offset=" + offset;
+            DevopsHttp.Response resp = http.get(url, Duration.ofSeconds(10));
+            lastStatus = resp.status();
+            Map<String, Object> body = resp.bodyAsMap();
+            if (!Integer.valueOf(200).equals(lastStatus) || body == null) {
+                break;
+            }
+            if (offset == 0 && body.get("total") instanceof Number n) {
+                total = n.intValue();
+            }
+            List<Integer> pageIds = extractBookIds(body);
+            for (Integer id : pageIds) {
+                if (!seen.add(id)) {
+                    duplicates = true;
+                }
+                collected.add(id);
+            }
+            if (pageIds.isEmpty() || offset + pageIds.size() >= total || pageIds.size() < pageSize) {
+                break;
+            }
+            offset += pageIds.size();
+        }
+        Collections.sort(collected);
+
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("query", term);
+        entry.put("http_status", lastStatus);
+        entry.put("total", total);
+        entry.put("returned_count", collected.size());
+        entry.put("duplicate_ids", duplicates);
+        entry.put("book_ids", collected);
+        return entry;
+    }
+
+    private static List<Integer> extractBookIds(Map<String, Object> body) {
+        if (body == null || !(body.get("results") instanceof List<?> results)) {
+            return List.of();
+        }
+        List<Integer> ids = new ArrayList<>(results.size());
+        for (Object item : results) {
+            if (item instanceof Map<?, ?> m) {
+                Object id = m.get("book_id") != null ? m.get("book_id") : m.get("id");
+                if (id instanceof Number n) {
+                    ids.add(n.intValue());
+                } else if (id != null) {
+                    try {
+                        ids.add(Integer.parseInt(String.valueOf(id).trim()));
+                    } catch (NumberFormatException ignored) {
+                        // Ignore non-numeric IDs
+                    }
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static boolean containsBookId(Map<String, Object> queryRecord, int targetBookId) {
+        if (queryRecord == null || !(queryRecord.get("book_ids") instanceof List<?> ids)) {
+            return false;
+        }
+        for (Object item : ids) {
+            if (item instanceof Number n && n.intValue() == targetBookId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static IndexStatusSnapshot fetchIndexStatus(DevopsHttp http, String indexUrl) {

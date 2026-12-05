@@ -1,20 +1,32 @@
 package com.fourbytees.devops.automation;
 
+import com.fourbytees.devops.automation.report.ChartRenderer;
 import com.fourbytees.devops.automation.report.PairedRunValidator;
 import com.fourbytees.devops.automation.report.ReportGeneratorCommand;
 import com.fourbytees.devops.automation.report.RunLoader;
+import com.fourbytees.devops.monitor.ArgParser;
 import com.fourbytees.devops.monitor.DevopsHttp;
+import com.fourbytees.devops.monitor.ResourceSample;
+import com.fourbytees.devops.monitor.RunArtifacts;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -183,5 +195,209 @@ class AutomationUnitTest {
                 List.of(new RunLoader.LoadedRun("limit-run", null, null, limitChaos, null)), outDir);
         String tex = Files.readString(outDir.resolve("table_chaos_integrity.tex"), StandardCharsets.UTF_8);
         assertTrue(tex.contains("2 (limit test)"), tex);
+    }
+
+    @Test
+    void multiTermSearchLoadRunnerRotatesQueriesAndBenchmarkResolvesFlags() throws Exception {
+        DeterministicCorpusGenerator corpus = new DeterministicCorpusGenerator(400, 2_000, 42L);
+        List<String> defaults = corpus.defaultBenchmarkQueries();
+        assertTrue(defaults.size() >= 8, "default query mix should cover frequent/medium/rare terms");
+        assertEquals("commonterm", defaults.get(0));
+
+        assertEquals(List.of("alpha", "beta", "gamma"),
+                BenchmarkCommand.resolveSearchQueries(
+                        ArgParser.parse(new String[] {"--search-queries", "alpha,beta,gamma"}, Set.of()), corpus));
+        assertEquals(List.of("solo"),
+                BenchmarkCommand.resolveSearchQueries(
+                        ArgParser.parse(new String[] {"--search-query", "solo"}, Set.of()), corpus));
+        assertEquals(defaults,
+                BenchmarkCommand.resolveSearchQueries(ArgParser.parse(new String[] {}, Set.of()), corpus));
+
+        Map<String, AtomicInteger> hitsByQuery = new ConcurrentHashMap<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/search", ex -> {
+            Map<String, String> params = parseQueryParams(ex.getRequestURI().getRawQuery());
+            String q = params.getOrDefault("q", "");
+            hitsByQuery.computeIfAbsent(q, k -> new AtomicInteger()).incrementAndGet();
+            writeJson(ex, 200, "{\"total\":1,\"results\":[{\"book_id\":100000}]}");
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            SearchLoadRunner runner = new SearchLoadRunner(new DevopsHttp());
+            SearchLoadRunner.WindowResult multi = runner.runWindow(
+                    base, 2, 1, 0, List.of("alpha", "beta", "gamma"), "run-multi", 1);
+            assertEquals(3, multi.summary().get("query_count"));
+            assertTrue(hitsByQuery.getOrDefault("alpha", new AtomicInteger()).get() > 0);
+            assertTrue(hitsByQuery.getOrDefault("beta", new AtomicInteger()).get() > 0);
+            assertTrue(hitsByQuery.getOrDefault("gamma", new AtomicInteger()).get() > 0);
+            assertTrue(multi.observations().stream().allMatch(o -> o.get("query") != null));
+
+            SearchLoadRunner.WindowResult legacy = runner.runWindow(base, 1, 1, 0, "solo", "run-legacy", 1);
+            assertEquals(1, legacy.summary().get("query_count"));
+            assertTrue(hitsByQuery.getOrDefault("solo", new AtomicInteger()).get() > 0);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void equivalenceVerificationPaginatesSortsBookIdsAndPairedValidatorChecksEquivalence() throws Exception {
+        List<Integer> commonIdsDesc = new ArrayList<>();
+        for (int id = 100_104; id >= 100_000; id--) {
+            commonIdsDesc.add(id);
+        }
+        String firstUnique = DeterministicCorpusGenerator.uniqueTermFor(100_000);
+        String probeUnique = DeterministicCorpusGenerator.uniqueTermFor(100_104);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/search", ex -> {
+            Map<String, String> params = parseQueryParams(ex.getRequestURI().getRawQuery());
+            String q = params.getOrDefault("q", "");
+            int offset = Integer.parseInt(params.getOrDefault("offset", "0"));
+            int limit = Integer.parseInt(params.getOrDefault("limit", "20"));
+            List<Integer> all = switch (q) {
+                case "commonterm" -> commonIdsDesc;
+                case "lexaterm" -> List.of(100_010, 100_002, 100_050);
+                default -> {
+                    if (firstUnique.equals(q)) yield List.of(100_000);
+                    if (probeUnique.equals(q)) yield List.of(100_104);
+                    yield List.of();
+                }
+            };
+            int from = Math.min(offset, all.size());
+            int to = Math.min(offset + limit, all.size());
+            List<Map<String, Object>> page = all.subList(from, to).stream()
+                    .map(id -> Map.<String, Object>of("book_id", id)).toList();
+            String json = RunArtifacts.gson().toJson(Map.of(
+                    "query", q, "total", all.size(), "offset", offset, "limit", limit, "results", page));
+            writeJson(ex, 200, json);
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            BenchmarkCommand.EquivalenceVerification ver = BenchmarkCommand.verifySearchEquivalence(
+                    new DevopsHttp(), base, List.of("commonterm", "lexaterm"), 100_000, 100_104);
+            assertEquals(Boolean.TRUE, ver.summary().get("passed"));
+            assertEquals(4, ver.queryResults().size());
+
+            Map<String, Object> commonEntry = ver.queryResults().get(0);
+            assertEquals("commonterm", commonEntry.get("query"));
+            assertEquals(105, commonEntry.get("total"));
+            assertEquals(105, commonEntry.get("returned_count"));
+            assertEquals(Boolean.FALSE, commonEntry.get("duplicate_ids"));
+            List<Integer> expectedSorted = new ArrayList<>(commonIdsDesc);
+            Collections.sort(expectedSorted);
+            assertEquals(expectedSorted, commonEntry.get("book_ids"));
+
+            // Persist paired Design A and Design B runs with expected_query_results.json
+            Path runsDir = tempDir.resolve("eq-runs");
+            Map<String, Object> sharedParams = Map.of(
+                    "batch_sizes", List.of(25, 100),
+                    "incremental_batch_size", 20,
+                    "words_per_book", 400,
+                    "concurrency", List.of(1, 8),
+                    "duration_seconds", 60,
+                    "search_queries", List.of("commonterm", "lexaterm")
+            );
+            Map<String, Object> expectedDoc = Map.of("run_id", "r", "queries", ver.queryResults());
+            RunArtifacts.writeJson(runsDir.resolve("run-a/benchmark.json"), Map.of(
+                    "run_id", "run-a", "design", "design-a", "scaling_configuration", "4n",
+                    "parameters", sharedParams, "resource_samples", List.of()));
+            RunArtifacts.writeJson(runsDir.resolve("run-a/expected_query_results.json"), expectedDoc);
+            RunArtifacts.writeJson(runsDir.resolve("run-b/benchmark.json"), Map.of(
+                    "run_id", "run-b", "design", "design-b", "scaling_configuration", "4n",
+                    "parameters", sharedParams, "resource_samples", List.of()));
+            RunArtifacts.writeJson(runsDir.resolve("run-b/expected_query_results.json"), expectedDoc);
+
+            List<RunLoader.LoadedRun> loadedMatched = RunLoader.loadRuns(runsDir);
+            assertTrue(PairedRunValidator.validate(loadedMatched).isEmpty(), "identical equivalence files must pair cleanly");
+
+            // Now introduce a search equivalence drift in Design B and verify PairedRunValidator catches it
+            Map<String, Object> driftedDoc = Map.of("run_id", "run-b", "queries", List.of(
+                    Map.of("query", "commonterm", "total", 104, "book_ids", expectedSorted.subList(0, 104)),
+                    Map.of("query", "lexaterm", "total", 3, "book_ids", List.of(100_002, 100_010, 100_050)),
+                    Map.of("query", firstUnique, "total", 1, "book_ids", List.of(100_000)),
+                    Map.of("query", probeUnique, "total", 1, "book_ids", List.of(100_104))
+            ));
+            RunArtifacts.writeJson(runsDir.resolve("run-b/expected_query_results.json"), driftedDoc);
+            List<PairedRunValidator.PairingIssue> issues = PairedRunValidator.validate(RunLoader.loadRuns(runsDir));
+            assertTrue(issues.stream().anyMatch(i -> i.message().contains("Search equivalence mismatch")),
+                    "expected equivalence mismatch issue, got: " + issues);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void runLoaderMergesMultiHostResourceCsvsAndDeduplicatesWithoutRemoteDockerApi() throws Exception {
+        Path runsDir = tempDir.resolve("multi-host-runs");
+        Path runDir = runsDir.resolve("lab-4n-a");
+        Map<String, Object> s1 = new ResourceSample(
+                "2026-01-01T10:00:01Z", "lab-4n-a", "design-a", "4n", "search_c8",
+                "node1", "design-a-worker-1", 31.5, 420.0, 1000.0, 2000.0, 0.0, 0.0, "").toRow();
+        Map<String, Object> s1Extra = new ResourceSample(
+                "2026-01-01T10:00:02Z", "lab-4n-a", "design-a", "4n", "search_c8",
+                "node1", "design-a-worker-1", 33.0, 425.0, 1500.0, 2500.0, 0.0, 0.0, "").toRow();
+        Map<String, Object> s2a = new ResourceSample(
+                "2026-01-01T10:00:01Z", "lab-4n-a", "design-a", "4n", "search_c8",
+                "node2", "design-a-worker-1", 28.0, 390.0, 3000.0, 4000.0, 0.0, 0.0, "").toRow();
+        Map<String, Object> s2b = new ResourceSample(
+                "2026-01-01T10:00:02Z", "lab-4n-a", "design-a", "4n", "search_c8",
+                "node2", "design-a-worker-1", 29.0, 395.0, 3500.0, 4500.0, 0.0, 0.0, "").toRow();
+        Map<String, Object> s3 = new ResourceSample(
+                "2026-01-01T10:00:01Z", "lab-4n-a", "design-a", "4n", "search_c8",
+                "node3", "design-a-worker-1", 45.0, 512.0, 9000.0, 12000.0, 0.0, 0.0, "").toRow();
+
+        RunArtifacts.writeJson(runDir.resolve("benchmark.json"), Map.of(
+                "run_id", "lab-4n-a", "design", "design-a", "scaling_configuration", "4n",
+                "resource_samples", List.of(s1)));
+        // resources.csv duplicates s1 and adds s1Extra; resources-node2.csv and resources-node3.csv add other PCs
+        RunArtifacts.writeCsv(runDir.resolve("resources.csv"), ResourceSample.CSV_COLUMNS, List.of(s1, s1Extra));
+        RunArtifacts.writeCsv(runDir.resolve("resources-node2.csv"), ResourceSample.CSV_COLUMNS, List.of(s2a, s2b));
+        RunArtifacts.writeCsv(runDir.resolve("resources-node3.csv"), ResourceSample.CSV_COLUMNS, List.of(s3));
+
+        List<RunLoader.LoadedRun> loaded = RunLoader.loadRuns(runsDir);
+        assertEquals(1, loaded.size());
+        List<Map<String, Object>> merged = (List<Map<String, Object>>) loaded.get(0).benchmark().get("resource_samples");
+        assertEquals(5, merged.size(), "must merge resources.csv + resources-*.csv without duplicating s1");
+
+        Set<Object> hosts = new java.util.LinkedHashSet<>();
+        for (Map<String, Object> row : merged) {
+            hosts.add(row.get("host"));
+        }
+        assertEquals(Set.of("node1", "node2", "node3"), hosts);
+        Map<String, Object> node3Row = merged.stream().filter(r -> "node3".equals(r.get("host"))).findFirst().orElseThrow();
+        assertEquals(9000.0, ((Number) node3Row.get("net_in_bytes")).doubleValue(), 0.01);
+        assertEquals(12000.0, ((Number) node3Row.get("net_out_bytes")).doubleValue(), 0.01);
+
+        Path chartOut = tempDir.resolve("merged-charts");
+        ChartRenderer.renderAll(loaded, chartOut);
+        assertTrue(Files.isRegularFile(chartOut.resolve("fig_resource_footprint.png")));
+    }
+
+    private static Map<String, String> parseQueryParams(String rawQuery) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) return map;
+        for (String pair : rawQuery.split("&")) {
+            String[] kv = pair.split("=", 2);
+            String key = URLDecoder.decode(kv[0], StandardCharsets.UTF_8);
+            String val = kv.length > 1 ? URLDecoder.decode(kv[1], StandardCharsets.UTF_8) : "";
+            map.put(key, val);
+        }
+        return map;
+    }
+
+    private static void writeJson(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws java.io.IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.getResponseHeaders().set("X-Worker-Id", "worker-mock");
+        ex.getResponseHeaders().set("X-Node-Host", "mock-host");
+        ex.getResponseHeaders().set("X-Served-Version", "1");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = ex.getResponseBody()) {
+            out.write(bytes);
+        }
     }
 }
