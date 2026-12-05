@@ -19,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Registers Hazelcast {@link MigrationListener} and {@link PartitionLostListener} hooks to track
@@ -31,6 +32,7 @@ final class HazelcastPartitionListener {
     private final String nodeId;
     private final HazelcastInstance hazelcast;
     private final HazelcastIndexConfig config;
+    private final LongSupplier rebuildEpochSupplier;
 
     private final AtomicBoolean rebalanceInProgress = new AtomicBoolean(false);
     private volatile long activeMigrationStartNano = 0L;
@@ -44,15 +46,18 @@ final class HazelcastPartitionListener {
     private final AtomicLong backupPromotionsCount = new AtomicLong();
     private final AtomicLong partitionLostCount = new AtomicLong();
     private final AtomicLong criticalPartitionLostCount = new AtomicLong();
+    private final AtomicLong lastCriticalLossRebuildEpoch = new AtomicLong(-1L);
     private final Deque<Map<String, Object>> rebalanceHistory = new ConcurrentLinkedDeque<>();
 
     private final UUID migrationListenerId;
     private final UUID partitionLostListenerId;
 
-    HazelcastPartitionListener(String nodeId, HazelcastInstance hazelcast, HazelcastIndexConfig config) {
+    HazelcastPartitionListener(String nodeId, HazelcastInstance hazelcast, HazelcastIndexConfig config,
+                               LongSupplier rebuildEpochSupplier) {
         this.nodeId = nodeId;
         this.hazelcast = hazelcast;
         this.config = config;
+        this.rebuildEpochSupplier = rebuildEpochSupplier;
 
         PartitionService ps = hazelcast.getPartitionService();
         this.migrationListenerId = ps.addMigrationListener(new IndexMigrationListener());
@@ -61,6 +66,7 @@ final class HazelcastPartitionListener {
 
     void clearCriticalLossOnRebuild() {
         criticalPartitionLostCount.set(0L);
+        lastCriticalLossRebuildEpoch.set(-1L);
     }
 
     long migrationCount() { return migrationCount.get(); }
@@ -68,7 +74,36 @@ final class HazelcastPartitionListener {
     long lastRebalanceDurationMs() { return lastRebalanceDurationMs.get(); }
     long partitionLostCount() { return partitionLostCount.get(); }
     long backupPromotionsCount() { return backupPromotionsCount.get(); }
-    long criticalPartitionLostCount() { return criticalPartitionLostCount.get(); }
+
+    long criticalPartitionLostCount() {
+        long currentLost = criticalPartitionLostCount.get();
+        if (currentLost == 0L) {
+            return 0L;
+        }
+        long lossEpoch = lastCriticalLossRebuildEpoch.get();
+        if (lossEpoch >= 0L) {
+            long globalEpoch = safeRebuildEpoch();
+            if (globalEpoch > lossEpoch) {
+                criticalPartitionLostCount.set(0L);
+                lastCriticalLossRebuildEpoch.set(-1L);
+                log.info("HZ_CRITICAL_LOSS_CLEARED_BY_GLOBAL_REBUILD node={} lossEpoch={} currentRebuildEpoch={}",
+                        nodeId, lossEpoch, globalEpoch);
+                return 0L;
+            }
+        }
+        return criticalPartitionLostCount.get();
+    }
+
+    private long safeRebuildEpoch() {
+        if (rebuildEpochSupplier == null) {
+            return 0L;
+        }
+        try {
+            return rebuildEpochSupplier.getAsLong();
+        } catch (RuntimeException e) {
+            return -1L;
+        }
+    }
 
     Map<String, Object> rebalanceSnapshot() {
         Map<String, Object> rebalance = new LinkedHashMap<>();
@@ -81,7 +116,7 @@ final class HazelcastPartitionListener {
         rebalance.put("totalRebalanceDurationMs", totalRebalanceDurationMs.get());
         rebalance.put("backupPromotionsCount", backupPromotionsCount.get());
         rebalance.put("partitionLostCount", partitionLostCount.get());
-        rebalance.put("criticalPartitionLostCount", criticalPartitionLostCount.get());
+        rebalance.put("criticalPartitionLostCount", criticalPartitionLostCount());
         rebalance.put("history", new ArrayList<>(rebalanceHistory));
         return rebalance;
     }
@@ -95,9 +130,11 @@ final class HazelcastPartitionListener {
             return;
         }
         long totalLost = partitionLostCount.incrementAndGet();
+        long epochAtLoss = Math.max(0L, safeRebuildEpoch());
+        lastCriticalLossRebuildEpoch.accumulateAndGet(epochAtLoss, Math::max);
         criticalPartitionLostCount.incrementAndGet();
-        log.error("HZ_PARTITION_LOST node={} partitionId={} lostBackupCount={} configuredBackups={} allReplicasLost={} source={} totalLost={}",
-                nodeId, partitionId, lostBackupCount, config.backupCount(), allReplicasLost, source, totalLost);
+        log.error("HZ_PARTITION_LOST node={} partitionId={} lostBackupCount={} configuredBackups={} allReplicasLost={} source={} totalLost={} rebuildEpoch={}",
+                nodeId, partitionId, lostBackupCount, config.backupCount(), allReplicasLost, source, totalLost, epochAtLoss);
     }
 
     void close() {

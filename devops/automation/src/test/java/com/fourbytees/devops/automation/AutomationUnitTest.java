@@ -377,6 +377,35 @@ class AutomationUnitTest {
         assertTrue(Files.isRegularFile(chartOut.resolve("fig_resource_footprint.png")));
     }
 
+    @Test
+    void chartRendererDeduplicatesDuplicateDesignAndScalingRunsDeterministically() throws Exception {
+        List<RunLoader.LoadedRun> baseMocks = RunLoader.mockRuns();
+        Map<String, Object> olderA = new LinkedHashMap<>(baseMocks.get(0).benchmark());
+        olderA.put("run_id", "20260101T090000Z-older");
+        olderA.put("environment", Map.of("captured_at_utc", "2026-01-01T09:00:00Z"));
+
+        Map<String, Object> newerA = new LinkedHashMap<>(baseMocks.get(0).benchmark());
+        newerA.put("run_id", "20260101T110000Z-newer");
+        newerA.put("environment", Map.of("captured_at_utc", "2026-01-01T11:00:00Z"));
+
+        List<RunLoader.LoadedRun> runsWithDuplicate = List.of(
+                new RunLoader.LoadedRun("20260101T090000Z-older", olderA, null, null, null),
+                new RunLoader.LoadedRun("20260101T110000Z-newer", newerA, null, null, null),
+                baseMocks.get(1)
+        );
+
+        List<RunLoader.LoadedRun> selected = ChartRenderer.selectLatestPerDesignAndScaling(runsWithDuplicate);
+        assertEquals(2, selected.size(), "must keep exactly one run per (design, scaling_configuration)");
+        assertTrue(selected.stream().anyMatch(r -> "20260101T110000Z-newer".equals(r.runId())),
+                "must select latest run by captured_at_utc/runId");
+        assertFalse(selected.stream().anyMatch(r -> "20260101T090000Z-older".equals(r.runId())));
+
+        Path outDir = tempDir.resolve("dedup-charts");
+        ChartRenderer.renderAll(runsWithDuplicate, outDir);
+        assertTrue(Files.isRegularFile(outDir.resolve("fig_scaling_throughput_latency.png")));
+        assertTrue(Files.isRegularFile(outDir.resolve("fig_incremental_indexing_cost.png")));
+    }
+
     private static Map<String, String> parseQueryParams(String rawQuery) {
         Map<String, String> map = new LinkedHashMap<>();
         if (rawQuery == null || rawQuery.isBlank()) return map;

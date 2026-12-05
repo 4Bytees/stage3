@@ -17,15 +17,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Read side over SQLite. Stage 2 opened a new connection for every query; here a small pool of
@@ -60,11 +59,15 @@ public class SqliteSearchBackend implements SearchBackend {
               AND (? IS NULL OR b.year = ?)
             """;
 
+    private record PooledConnection(Connection conn, long generation) {}
+
     private final String jdbcUrl;
     private final java.util.Properties props;
-    private final BlockingQueue<Connection> pool;
+    private final Object poolLock = new Object();
+    private final Deque<PooledConnection> idle = new ArrayDeque<>();
     private final int poolSize;
-    private final AtomicInteger created = new AtomicInteger();
+    private int activeCount = 0;
+    private long poolGeneration = 0L;
     private final LocalVersionTracker versionTracker;
     private volatile boolean closed;
 
@@ -72,52 +75,102 @@ public class SqliteSearchBackend implements SearchBackend {
         this.jdbcUrl = "jdbc:sqlite:" + dbPath;
         SQLiteConfig config = new SQLiteConfig();
         config.setReadOnly(true);
+        config.setBusyTimeout(SqliteStore.BUSY_TIMEOUT_MS);
         this.props = config.toProperties();
         this.poolSize = Math.max(1, poolSize);
-        this.pool = new ArrayBlockingQueue<>(this.poolSize);
         this.versionTracker = new LocalVersionTracker(dbPath);
     }
 
-    private Connection borrow() throws SQLException {
-        Connection pooled = pool.poll();
-        if (pooled != null) {
-            return pooled;
-        }
-        if (created.get() < poolSize) {
-            int n = created.incrementAndGet();
-            if (n <= poolSize) {
+    private PooledConnection borrow() throws SQLException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            long openGen = -1L;
+            List<Connection> staleToClose = null;
+            synchronized (poolLock) {
+                if (closed) {
+                    throw new SQLException("SQLite search backend is closed");
+                }
+                while (!idle.isEmpty()) {
+                    PooledConnection candidate = idle.pollFirst();
+                    if (candidate.generation() == poolGeneration && !isClosedQuietly(candidate.conn())) {
+                        return candidate;
+                    }
+                    activeCount--;
+                    if (staleToClose == null) {
+                        staleToClose = new ArrayList<>();
+                    }
+                    staleToClose.add(candidate.conn());
+                }
+                if (activeCount < poolSize) {
+                    activeCount++;
+                    openGen = poolGeneration;
+                } else {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+                    if (remainingMs <= 0L) {
+                        throw new SQLException("Timed out waiting for a read-only SQLite connection");
+                    }
+                    try {
+                        poolLock.wait(remainingMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new SQLException("Interrupted while waiting for a SQLite connection", e);
+                    }
+                }
+            }
+            closeQuietlyAll(staleToClose);
+            if (openGen >= 0L) {
                 try {
-                    return openConnection();
+                    return new PooledConnection(openConnection(), openGen);
                 } catch (SQLException | RuntimeException e) {
-                    created.decrementAndGet();
+                    synchronized (poolLock) {
+                        activeCount--;
+                        poolLock.notifyAll();
+                    }
                     throw e;
                 }
             }
-            created.decrementAndGet();
-        }
-        try {
-            Connection waited = pool.poll(5, TimeUnit.SECONDS);
-            if (waited == null) {
-                throw new SQLException("Timed out waiting for a read-only SQLite connection");
-            }
-            return waited;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new SQLException("Interrupted while waiting for a SQLite connection", e);
         }
     }
 
-    private void giveBack(Connection conn, boolean healthy) {
-        if (conn == null) return;
-        if (healthy && !closed && pool.offer(conn)) {
-            return;
+    private void giveBack(PooledConnection pooled, boolean healthy) {
+        if (pooled == null) return;
+        boolean keep = false;
+        synchronized (poolLock) {
+            if (healthy && !closed && pooled.generation() == poolGeneration && !isClosedQuietly(pooled.conn())) {
+                idle.addLast(pooled);
+                keep = true;
+            } else {
+                activeCount--;
+            }
+            poolLock.notifyAll();
         }
+        if (!keep) {
+            closeQuietly(pooled.conn());
+        }
+    }
+
+    private static boolean isClosedQuietly(Connection conn) {
+        try {
+            return conn == null || conn.isClosed();
+        } catch (SQLException e) {
+            return true;
+        }
+    }
+
+    private static void closeQuietly(Connection conn) {
+        if (conn == null) return;
         try {
             conn.close();
         } catch (SQLException ignored) {
-            // already broken
+            // already closed or broken
         }
-        created.decrementAndGet();
+    }
+
+    private static void closeQuietlyAll(List<Connection> conns) {
+        if (conns == null) return;
+        for (Connection c : conns) {
+            closeQuietly(c);
+        }
     }
 
     @FunctionalInterface
@@ -156,31 +209,36 @@ public class SqliteSearchBackend implements SearchBackend {
     }
 
     private <T> T withConnection(Work<T> work) {
-        Connection conn = null;
+        PooledConnection pooled = null;
         boolean healthy = false;
         try {
-            conn = borrow();
-            T out = work.run(conn);
+            pooled = borrow();
+            T out = work.run(pooled.conn());
             healthy = true;
             return out;
         } catch (SQLException e) {
             throw new StorageException("SQLite query failed against " + jdbcUrl, e);
         } finally {
-            giveBack(conn, healthy);
+            giveBack(pooled, healthy);
         }
     }
 
-    /** Closes idle pooled connections so new ones are opened on the freshly swapped content. */
-    public synchronized void reloadPool() {
-        Connection conn;
-        while ((conn = pool.poll()) != null) {
-            try {
-                conn.close();
-            } catch (SQLException ignored) {
-                // closing stale pooled connection
+    /**
+     * Advances the pool generation and closes idle connections so subsequent reads open fresh
+     * connections on swapped snapshot content while in-flight queries finish safely and retire on return.
+     */
+    public void reloadPool() {
+        List<Connection> toClose;
+        synchronized (poolLock) {
+            poolGeneration++;
+            toClose = new ArrayList<>(idle.size());
+            while (!idle.isEmpty()) {
+                toClose.add(idle.pollFirst().conn());
+                activeCount--;
             }
-            created.decrementAndGet();
+            poolLock.notifyAll();
         }
+        closeQuietlyAll(toClose);
     }
 
     public void markServedVersion(long version) {
@@ -319,14 +377,17 @@ public class SqliteSearchBackend implements SearchBackend {
 
     @Override
     public void close() {
-        closed = true;
-        Connection c;
-        while ((c = pool.poll()) != null) {
-            try {
-                c.close();
-            } catch (SQLException ignored) {
-                // closing
+        List<Connection> toClose;
+        synchronized (poolLock) {
+            closed = true;
+            poolGeneration++;
+            toClose = new ArrayList<>(idle.size());
+            while (!idle.isEmpty()) {
+                toClose.add(idle.pollFirst().conn());
+                activeCount--;
             }
+            poolLock.notifyAll();
         }
+        closeQuietlyAll(toClose);
     }
 }

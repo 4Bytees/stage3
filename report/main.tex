@@ -163,7 +163,7 @@ node4 & --- & \texttt{worker-node4} (\texttt{ROLES}) & 7083 & 5701\\
 \end{center}
 
 Default internal thread pools per worker JVM are \texttt{CRAWL\_THREADS=2},
-\texttt{INDEX\_JMS\_CONSUMERS=1}, \texttt{INDEX\_WORKER\_THREADS=2}, and
+\texttt{JMS\_CONSUMERS=2}, \texttt{INDEX\_WORKER\_THREADS=4}, and
 \texttt{SQLITE\_READ\_POOL=4} (Design A); any deviation in laboratory runs is recorded in run
 metadata alongside the number of physical hosts and worker processes.
 
@@ -198,9 +198,11 @@ during multi-node failure tests. Durability and visibility contracts are explici
 \texttt{X-Worker-Id}, \texttt{X-Node-Host}, and \texttt{X-Served-Version} headers, alongside
 task-ledger records captured by \texttt{devops-integration-test.jar} and
 \texttt{devops-monitor.jar}. Workers can reassign \texttt{crawl}, \texttt{index}, and
-\texttt{search} roles dynamically via \texttt{POST /internal/roles} without restarting.
+\texttt{search} roles dynamically via \texttt{PUT}/\texttt{POST /internal/roles} without restarting.
 
-Workers register with Consul using an HTTP \texttt{/ready} health check. The public gateway runs a
+Workers register with Consul only while the \texttt{search} role is active (automatically
+registering/deregistering on hot role changes) using an HTTP \texttt{/ready} health check
+(\texttt{Interval=2s}, \texttt{Timeout=1s}, \texttt{DeregisterCriticalServiceAfter=5m}). The public gateway runs a
 single shell-free container using Consul Template's native \texttt{-exec} mode to supervise Nginx
 and reload it with \texttt{SIGHUP}. Public traffic on port 7000 is restricted strictly to
 \texttt{GET /search}, \texttt{GET /books/\{id\}}, \texttt{GET /search/filters}, and
@@ -221,14 +223,16 @@ Real unique postings counts are computed directly with \texttt{BodyTokenizer} ra
         size (\texttt{index\_size\_MB}), real postings throughput, and the cost of indexing an
         identical fixed incremental batch (default 20 books) against the growing index.
   \item \textbf{Controlled paired comparisons and clean freshness:} before timed search windows,
-        the runner verifies search-result equivalence on common and unique probe terms and records
+        the runner verifies paginated search-result equivalence across a varied deterministic
+        multi-term query set (\texttt{--search-queries}, persisted in
+        \texttt{expected\_query\_results.json}) plus unique ground-truth probes, and records
         host hardware, JVM version, OS, Git commit SHA, and exact CLI parameters in
         \texttt{benchmark.json}. Freshness is measured individually per dedicated probe document
         from index commit/update to first visibility on \texttt{/search}, eliminating batch
         accumulation bias. No external process-spawn overhead is included in request latency.
   \item \textbf{Sustained search load, concurrent warm-up, repetitions, and full-phase telemetry:}
         each concurrency level (1, 8, and 16) runs a concurrent time-based warm-up (default 10 s)
-        followed by sustained 60-second measurement windows repeated 3 times, reporting mean,
+        followed by sustained 60-second multi-term round-robin windows repeated 3 times, reporting mean,
         standard deviation, and 95 \% Student-$t$ confidence intervals alongside p50, p95, p99, and
         maximum latencies. Resource telemetry (CPU, resident memory, network, and block I/O across
         workers and supporting services) is sampled concurrently during ingestion, indexing,
@@ -261,7 +265,7 @@ Ingestion & Throughput (docs/s), elapsed time per tier & \texttt{ingestion-index
 Indexing & Tier \& fixed-batch docs/s, real postings/s, \texttt{index\_size\_MB} & \texttt{incremental-indexing.csv}\\
 Search & req/s, mean, p50, p95, p99, max latency, 95 \% CI & \texttt{search-aggregated.csv}\\
 Index freshness & Commit-to-\texttt{/search} visibility per probe (ms) & \texttt{freshness.csv}\\
-Resource use & CPU \%, resident MiB, Net/Block I/O (workers + support services) & \texttt{resources.csv}\\
+Resource use & CPU \%, resident MiB, Net/Block I/O (workers + support services) & \texttt{resources.csv}, \texttt{resources-<host>.csv}\\
 Recovery & Consul/Nginx propagation (ms), chaos availability \& integrity & \texttt{discovery-lifecycle.json}, \texttt{chaos.json}\\
 \bottomrule
 \end{tabular}

@@ -65,4 +65,29 @@ class SqliteStoreTest {
 
         assertThrows(StorageException.class, store::booksCount);
     }
+
+    @Test
+    void schemaCreatesPostingsBookIdIndexAndConnectionsApplyBusyTimeout() throws Exception {
+        Path dbPath = tempDir.resolve("schema-check.db");
+        SqliteStore store = new SqliteStore(dbPath.toString());
+
+        boolean hasBookIdIndex = false;
+        int busyTimeoutMs = 0;
+        try (Connection conn = store.openConnection(); Statement stmt = conn.createStatement()) {
+            try (var rs = stmt.executeQuery("PRAGMA index_list('postings');")) {
+                while (rs.next()) {
+                    if ("idx_postings_book_id".equals(rs.getString("name"))) {
+                        hasBookIdIndex = true;
+                    }
+                }
+            }
+            try (var rs = stmt.executeQuery("PRAGMA busy_timeout;")) {
+                if (rs.next()) {
+                    busyTimeoutMs = rs.getInt(1);
+                }
+            }
+        }
+        assertTrue(hasBookIdIndex, "postings table must have idx_postings_book_id index to avoid full table scans on delete");
+        assertEquals(SqliteStore.BUSY_TIMEOUT_MS, busyTimeoutMs, "SQLite store connections must apply busy_timeout");
+    }
 }

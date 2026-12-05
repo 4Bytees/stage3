@@ -23,6 +23,7 @@ public final class SystemConstants {
 
     public static final String MAP_CRAWL_TASKS = "crawl-tasks";
     public static final String MAP_DOCUMENTS = "documents";
+    public static final String MAP_UNPUBLISHED_DOCS = "unpublished-docs";
     public static final String MAP_TASK_LEDGER = "task-ledger";
     public static final String MAP_ROLE_ASSIGNMENTS = "role-assignments";
     public static final String MAP_INDEX_META = "index-meta";

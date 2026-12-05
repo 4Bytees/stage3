@@ -20,6 +20,7 @@ public final class HazelcastIndexStore {
 
     public static final String KEY_ACTIVE_GEN = "active-gen";
     public static final String KEY_GEN_SEQ = "gen-seq";
+    public static final String KEY_REBUILD_EPOCH = "rebuild-epoch";
 
     private final HazelcastInstance hazelcast;
     private final HazelcastIndexConfig config;
@@ -32,6 +33,7 @@ public final class HazelcastIndexStore {
         this.controlMap = hazelcast.getMap(controlMapName());
         this.controlMap.putIfAbsent(KEY_ACTIVE_GEN, 0L);
         this.controlMap.putIfAbsent(KEY_GEN_SEQ, 0L);
+        this.controlMap.putIfAbsent(KEY_REBUILD_EPOCH, 0L);
         // Warm up active generation maps so partition assignment is initialized immediately on startup.
         long gen = activeGeneration();
         postingsMap(gen).getLocalMapStats();
@@ -92,6 +94,27 @@ public final class HazelcastIndexStore {
     public long switchActiveGeneration(long newGeneration) {
         Long previous = controlMap.put(KEY_ACTIVE_GEN, newGeneration);
         return previous == null ? 0L : previous;
+    }
+
+    public long rebuildEpoch() {
+        Long epoch = controlMap.get(KEY_REBUILD_EPOCH);
+        return epoch == null ? 0L : epoch;
+    }
+
+    public long incrementRebuildEpoch() {
+        while (true) {
+            Long current = controlMap.get(KEY_REBUILD_EPOCH);
+            if (current == null) {
+                if (controlMap.putIfAbsent(KEY_REBUILD_EPOCH, 1L) == null) {
+                    return 1L;
+                }
+            } else {
+                long next = current + 1L;
+                if (controlMap.replace(KEY_REBUILD_EPOCH, current, next)) {
+                    return next;
+                }
+            }
+        }
     }
 
     public void destroyGeneration(long generation) {

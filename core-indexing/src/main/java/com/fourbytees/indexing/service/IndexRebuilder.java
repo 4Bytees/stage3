@@ -148,7 +148,11 @@ public class IndexRebuilder {
             }
         } finally {
             if (session != null) {
-                session.abort();
+                try {
+                    session.abort();
+                } catch (RuntimeException e) {
+                    log.warn("Failed to abort uncommitted rebuild session cleanly: {}", e.toString());
+                }
             }
             if (rebuildLockHeld) {
                 IndexingOrchestrator.unlockQuietly(rebuildLock);

@@ -61,32 +61,39 @@ public final class HazelcastSearchBackend implements SearchBackend {
         try {
             for (int attempt = 0; attempt < 2; attempt++) {
                 long gen = store.activeGeneration();
-                IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
+                try {
+                    IMap<String, TermPostings> postingsMap = store.postingsMap(gen);
 
-                Partition partition = hazelcast.getPartitionService().getPartition(term);
-                Member owner = partition != null ? partition.getOwner() : null;
-                boolean localPartition = owner != null && owner.localMember();
+                    Partition partition = hazelcast.getPartitionService().getPartition(term);
+                    Member owner = partition != null ? partition.getOwner() : null;
+                    boolean localPartition = owner != null && owner.localMember();
 
-                long t0 = System.nanoTime();
-                postings = postingsMap.get(term);
-                long lookupLatencyNs = System.nanoTime() - t0;
-                if (attempt == 0) {
-                    diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
-                }
+                    long t0 = System.nanoTime();
+                    postings = postingsMap.get(term);
+                    long lookupLatencyNs = System.nanoTime() - t0;
+                    if (attempt == 0) {
+                        diagnostics.recordTermLookup(localPartition, lookupLatencyNs);
+                    }
 
-                if (postings == null || postings.isEmpty()) {
-                    if (attempt == 0 && store.activeGeneration() != gen) {
+                    if (postings == null || postings.isEmpty()) {
+                        if (attempt == 0 && store.activeGeneration() != gen) {
+                            continue;
+                        }
+                        return new SearchResult(Collections.emptyList(), 0);
+                    }
+
+                    Set<Integer> candidateIds = postings.bookIds();
+                    candidateBooks = store.booksMap(gen).getAll(candidateIds);
+                    if (candidateBooks.size() < candidateIds.size() && attempt == 0 && store.activeGeneration() != gen) {
                         continue;
                     }
-                    return new SearchResult(Collections.emptyList(), 0);
+                    break;
+                } catch (RuntimeException e) {
+                    if (attempt == 0 && hazelcast.getLifecycleService().isRunning() && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    throw e;
                 }
-
-                Set<Integer> candidateIds = postings.bookIds();
-                candidateBooks = store.booksMap(gen).getAll(candidateIds);
-                if (candidateBooks.size() < candidateIds.size() && attempt == 0 && store.activeGeneration() != gen) {
-                    continue;
-                }
-                break;
             }
         } catch (StorageException e) {
             throw e;
@@ -157,8 +164,22 @@ public final class HazelcastSearchBackend implements SearchBackend {
             throw new StorageException("Hazelcast search backend is not active");
         }
         try {
-            StoredBook stored = store.booksMap(store.activeGeneration()).get(bookId);
-            return stored == null ? Optional.empty() : Optional.of(stored.toBook());
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long gen = store.activeGeneration();
+                try {
+                    StoredBook stored = store.booksMap(gen).get(bookId);
+                    if (stored == null && attempt == 0 && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    return stored == null ? Optional.empty() : Optional.of(stored.toBook());
+                } catch (RuntimeException e) {
+                    if (attempt == 0 && hazelcast.getLifecycleService().isRunning() && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    throw e;
+                }
+            }
+            return Optional.empty();
         } catch (StorageException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -172,15 +193,29 @@ public final class HazelcastSearchBackend implements SearchBackend {
             throw new StorageException("Hazelcast search backend is not active");
         }
         try {
-            Set<String> keys = store.languagesMap(store.activeGeneration()).keySet();
-            List<String> out = new ArrayList<>(keys.size());
-            for (String lang : keys) {
-                if (lang != null && !lang.isEmpty()) {
-                    out.add(lang);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long gen = store.activeGeneration();
+                try {
+                    Set<String> keys = store.languagesMap(gen).keySet();
+                    if (keys.isEmpty() && attempt == 0 && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    List<String> out = new ArrayList<>(keys.size());
+                    for (String lang : keys) {
+                        if (lang != null && !lang.isEmpty()) {
+                            out.add(lang);
+                        }
+                    }
+                    Collections.sort(out);
+                    return out;
+                } catch (RuntimeException e) {
+                    if (attempt == 0 && hazelcast.getLifecycleService().isRunning() && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    throw e;
                 }
             }
-            Collections.sort(out);
-            return out;
+            return Collections.emptyList();
         } catch (StorageException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -194,15 +229,29 @@ public final class HazelcastSearchBackend implements SearchBackend {
             throw new StorageException("Hazelcast search backend is not active");
         }
         try {
-            Set<Integer> keys = store.yearsMap(store.activeGeneration()).keySet();
-            List<Integer> out = new ArrayList<>(keys.size());
-            for (Integer year : keys) {
-                if (year != null && year > 0) {
-                    out.add(year);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long gen = store.activeGeneration();
+                try {
+                    Set<Integer> keys = store.yearsMap(gen).keySet();
+                    if (keys.isEmpty() && attempt == 0 && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    List<Integer> out = new ArrayList<>(keys.size());
+                    for (Integer year : keys) {
+                        if (year != null && year > 0) {
+                            out.add(year);
+                        }
+                    }
+                    Collections.sort(out);
+                    return out;
+                } catch (RuntimeException e) {
+                    if (attempt == 0 && hazelcast.getLifecycleService().isRunning() && store.activeGeneration() != gen) {
+                        continue;
+                    }
+                    throw e;
                 }
             }
-            Collections.sort(out);
-            return out;
+            return Collections.emptyList();
         } catch (StorageException e) {
             throw e;
         } catch (RuntimeException e) {

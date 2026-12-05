@@ -113,4 +113,37 @@ public class IndexRebuilderTest {
         assertEquals(2, f.writer.indexedBooksCount());
         rebuilder.shutdown();
     }
+
+    @Test
+    void abortExceptionStillReleasesRunningFlagAndClusterRebuildLock() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger beginCalls = new java.util.concurrent.atomic.AtomicInteger();
+        com.fourbytees.common.spi.IndexWriter abortThrowingWriter = new com.fourbytees.common.spi.IndexWriter() {
+            @Override public void saveBookIndex(BookMetadata meta, Map<String, List<Integer>> postings) {}
+            @Override public int indexedBooksCount() { return 0; }
+            @Override public double sizeMb() { return 0.0; }
+            @Override public com.fourbytees.common.spi.RebuildSession beginRebuild() {
+                int call = beginCalls.incrementAndGet();
+                return new com.fourbytees.common.spi.RebuildSession() {
+                    @Override public void saveBookIndex(BookMetadata meta, Map<String, List<Integer>> postings) throws Exception {
+                        if (call == 1) throw new IOException("simulated write failure");
+                    }
+                    @Override public void commit() {}
+                    @Override public void abort() {
+                        throw new RuntimeException("simulated abort failure");
+                    }
+                };
+            }
+        };
+
+        f.downloaded(1, "ocean wave");
+        IndexRebuilder rebuilder = new IndexRebuilder(abortThrowingWriter, f.coord, f.orchestrator, 2, 5_000, 30_000, f.ledger);
+        try {
+            assertThrows(IndexRebuilder.RebuildFailedException.class, rebuilder::rebuild);
+            // Second rebuild must NOT fail with RebuildInProgressException (409)
+            IndexRebuilder.RebuildResult second = rebuilder.rebuild();
+            assertEquals(1, second.booksProcessed());
+        } finally {
+            rebuilder.shutdown();
+        }
+    }
 }

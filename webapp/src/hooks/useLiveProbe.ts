@@ -39,7 +39,8 @@ export function computeWorkerDistribution(traces: WorkerResponseMeta[]): WorkerD
     if (existing) {
       existing.count += 1;
       existing.totalLatency += trace.latencyMs;
-      if (trace.servedVersion !== null) {
+      // traces is newest-first ([latest, ..., oldest]): preserve the newest non-null servedVersion
+      if (existing.lastServedVersion === null && trace.servedVersion !== null) {
         existing.lastServedVersion = trace.servedVersion;
       }
     } else {
@@ -70,6 +71,7 @@ export function useLiveProbe(intervalMs = 3_000): UseLiveProbeReturn {
   const [probing, setProbing] = useState(false);
   const [burstRunning, setBurstRunning] = useState(false);
   const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
 
   const recordTrace = useCallback((meta: WorkerResponseMeta) => {
     setTraces((prev) => [meta, ...prev].slice(0, MAX_HISTORY));
@@ -80,6 +82,8 @@ export function useLiveProbe(intervalMs = 3_000): UseLiveProbeReturn {
   }, []);
 
   const probeOnce = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setProbing(true);
     try {
       const health = await fetchGatewayHealth();
@@ -97,6 +101,7 @@ export function useLiveProbe(intervalMs = 3_000): UseLiveProbeReturn {
         }
       }
     } finally {
+      inFlightRef.current = false;
       if (mountedRef.current) {
         setProbing(false);
       }

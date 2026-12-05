@@ -21,6 +21,8 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -31,9 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link UpsertPostingsEntryProcessor} and {@link RemoveBookPostingsEntryProcessor} without global
  * term locks or the Hazelcast CP subsystem.</p>
  */
-public final class HazelcastIndexWriter implements IndexWriter {
+public final class HazelcastIndexWriter implements IndexWriter, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(HazelcastIndexWriter.class);
     private static final long BOOK_LOCK_LEASE_MS = 60_000L;
+    static final long DEFAULT_GENERATION_GRACE_MS = 5_000L;
 
     public record BookMutationSummary(
             int bookId,
@@ -49,11 +52,29 @@ public final class HazelcastIndexWriter implements IndexWriter {
     private final String localNodeId;
     private final HazelcastIndexStore store;
     private final HazelcastIndexDiagnostics diagnostics;
+    private final long generationGraceMs;
+    private final ScheduledExecutorService cleanupExecutor;
 
     public HazelcastIndexWriter(String localNodeId, HazelcastIndexStore store, HazelcastIndexDiagnostics diagnostics) {
+        this(localNodeId, store, diagnostics, DEFAULT_GENERATION_GRACE_MS);
+    }
+
+    HazelcastIndexWriter(String localNodeId, HazelcastIndexStore store, HazelcastIndexDiagnostics diagnostics,
+                         long generationGraceMs) {
         this.localNodeId = localNodeId;
         this.store = store;
         this.diagnostics = diagnostics;
+        this.generationGraceMs = Math.max(0L, generationGraceMs);
+        this.cleanupExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "hz-gen-cleanup-" + localNodeId);
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @Override
+    public void close() {
+        cleanupExecutor.shutdownNow();
     }
 
     @Override
@@ -92,21 +113,24 @@ public final class HazelcastIndexWriter implements IndexWriter {
         List<MutationReceipt> receipts = new ArrayList<>();
         booksMap.lock(bookId, BOOK_LOCK_LEASE_MS, TimeUnit.MILLISECONDS);
         try {
-            StoredBook oldBook = booksMap.remove(bookId);
-            Set<String> oldTerms = bookTermsMap.remove(bookId);
+            StoredBook oldBook = booksMap.get(bookId);
+            Set<String> oldTerms = bookTermsMap.get(bookId);
             if (oldTerms != null && !oldTerms.isEmpty()) {
                 receipts.addAll(removeTermsPartitioned(postingsMap, bookId, oldTerms));
             }
             if (oldBook != null) {
-                String oldLang = normalizeFacetLanguage(oldBook.language());
-                if (oldLang != null) {
-                    languagesMap.executeOnKey(oldLang, new RefCountDeltaEntryProcessor<>(-1));
-                }
-                Integer oldYear = normalizeFacetYear(oldBook.year());
-                if (oldYear != null) {
-                    yearsMap.executeOnKey(oldYear, new RefCountDeltaEntryProcessor<>(-1));
-                }
+                applyFacetsWithRollback(languagesMap, yearsMap, oldBook, null, () -> {
+                    bookTermsMap.delete(bookId);
+                    booksMap.delete(bookId);
+                });
+            } else {
+                bookTermsMap.delete(bookId);
+                booksMap.delete(bookId);
             }
+        } catch (StorageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new StorageException("Hazelcast index delete failed for book " + bookId, e);
         } finally {
             unlockQuietly(booksMap, bookId);
         }
@@ -141,11 +165,12 @@ public final class HazelcastIndexWriter implements IndexWriter {
                     throw new IllegalStateException("RebuildSession for generation " + stagingGen + " was already finalized");
                 }
                 long previousGen = store.switchActiveGeneration(stagingGen);
+                long rebuildEpoch = store.incrementRebuildEpoch();
                 diagnostics.clearCriticalLossOnRebuild();
-                log.info("HZ_INDEX_REBUILD_COMMIT coordinatorNode={} newActiveGeneration={} previousGeneration={}",
-                        localNodeId, stagingGen, previousGen);
+                log.info("HZ_INDEX_REBUILD_COMMIT coordinatorNode={} newActiveGeneration={} previousGeneration={} rebuildEpoch={} graceMs={}",
+                        localNodeId, stagingGen, previousGen, rebuildEpoch, generationGraceMs);
                 if (previousGen != stagingGen) {
-                    store.destroyGeneration(previousGen);
+                    scheduleGenerationDestroy(previousGen);
                 }
             }
 
@@ -204,8 +229,14 @@ public final class HazelcastIndexWriter implements IndexWriter {
             StoredBook previousBook = booksMap.get(bookId);
             Set<String> previousTerms = bookTermsMap.get(bookId);
 
-            // Publish metadata before postings so concurrent readers always find metadata for any visible posting.
-            booksMap.set(bookId, StoredBook.fromMetadata(meta));
+            // Record union of old and new terms first so any mid-flight failure never leaves untracked orphan postings.
+            Set<String> trackedTerms = new HashSet<>(newTermFreqs.keySet());
+            if (previousTerms != null) {
+                trackedTerms.addAll(previousTerms);
+            }
+            if (!trackedTerms.isEmpty()) {
+                bookTermsMap.set(bookId, trackedTerms);
+            }
 
             if (!newTermFreqs.isEmpty()) {
                 allReceipts.addAll(upsertTermsPartitioned(postingsMap, bookId, newTermFreqs));
@@ -230,7 +261,11 @@ public final class HazelcastIndexWriter implements IndexWriter {
                 bookTermsMap.set(bookId, new HashSet<>(newTermFreqs.keySet()));
             }
 
-            updateFacets(languagesMap, yearsMap, previousBook, meta);
+            // Commit facet deltas and booksMap metadata together at the end: if any earlier posting mutation failed,
+            // previousBook stays untouched in booksMap so retries remain 100% idempotent with zero facet refcount drift.
+            StoredBook newStoredBook = StoredBook.fromMetadata(meta);
+            applyFacetsWithRollback(languagesMap, yearsMap, previousBook, meta,
+                    () -> booksMap.set(bookId, newStoredBook));
         } finally {
             if (lockBook) {
                 unlockQuietly(booksMap, bookId);
@@ -302,30 +337,78 @@ public final class HazelcastIndexWriter implements IndexWriter {
         return out;
     }
 
-    private static void updateFacets(IMap<String, Integer> languagesMap,
-                                     IMap<Integer, Integer> yearsMap,
-                                     StoredBook previousBook,
-                                     BookMetadata newMeta) {
-        String oldLang = normalizeFacetLanguage(previousBook != null ? previousBook.language() : null);
-        String newLang = normalizeFacetLanguage(newMeta.language());
-        if (!Objects.equals(oldLang, newLang)) {
-            if (oldLang != null) {
-                languagesMap.executeOnKey(oldLang, new RefCountDeltaEntryProcessor<>(-1));
-            }
-            if (newLang != null) {
-                languagesMap.executeOnKey(newLang, new RefCountDeltaEntryProcessor<>(1));
-            }
+    private void scheduleGenerationDestroy(long previousGen) {
+        if (generationGraceMs <= 0L) {
+            store.destroyGeneration(previousGen);
+            return;
         }
+        try {
+            cleanupExecutor.schedule(() -> {
+                if (!store.hazelcast().getLifecycleService().isRunning()) {
+                    return;
+                }
+                if (store.activeGeneration() != previousGen) {
+                    store.destroyGeneration(previousGen);
+                }
+            }, generationGraceMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            log.debug("Deferred cleanup executor rejected generation {} destroy (shutting down?): {}",
+                    previousGen, e.toString());
+        }
+    }
 
+    static void applyFacetsWithRollback(IMap<String, Integer> languagesMap,
+                                                IMap<Integer, Integer> yearsMap,
+                                                StoredBook previousBook,
+                                                BookMetadata newMeta,
+                                                Runnable commitBookMetadata) {
+        String oldLang = normalizeFacetLanguage(previousBook != null ? previousBook.language() : null);
+        String newLang = normalizeFacetLanguage(newMeta != null ? newMeta.language() : null);
         Integer oldYear = normalizeFacetYear(previousBook != null ? previousBook.year() : null);
-        Integer newYear = normalizeFacetYear(newMeta.year());
-        if (!Objects.equals(oldYear, newYear)) {
-            if (oldYear != null) {
-                yearsMap.executeOnKey(oldYear, new RefCountDeltaEntryProcessor<>(-1));
+        Integer newYear = normalizeFacetYear(newMeta != null ? newMeta.year() : null);
+
+        boolean langDecApplied = false;
+        boolean langIncApplied = false;
+        boolean yearDecApplied = false;
+        boolean yearIncApplied = false;
+
+        try {
+            if (!Objects.equals(oldLang, newLang)) {
+                if (oldLang != null) {
+                    languagesMap.executeOnKey(oldLang, new RefCountDeltaEntryProcessor<>(-1));
+                    langDecApplied = true;
+                }
+                if (newLang != null) {
+                    languagesMap.executeOnKey(newLang, new RefCountDeltaEntryProcessor<>(1));
+                    langIncApplied = true;
+                }
             }
-            if (newYear != null) {
-                yearsMap.executeOnKey(newYear, new RefCountDeltaEntryProcessor<>(1));
+            if (!Objects.equals(oldYear, newYear)) {
+                if (oldYear != null) {
+                    yearsMap.executeOnKey(oldYear, new RefCountDeltaEntryProcessor<>(-1));
+                    yearDecApplied = true;
+                }
+                if (newYear != null) {
+                    yearsMap.executeOnKey(newYear, new RefCountDeltaEntryProcessor<>(1));
+                    yearIncApplied = true;
+                }
             }
+            commitBookMetadata.run();
+        } catch (RuntimeException e) {
+            rollbackQuietly(yearIncApplied ? () -> yearsMap.executeOnKey(newYear, new RefCountDeltaEntryProcessor<>(-1)) : null);
+            rollbackQuietly(yearDecApplied ? () -> yearsMap.executeOnKey(oldYear, new RefCountDeltaEntryProcessor<>(1)) : null);
+            rollbackQuietly(langIncApplied ? () -> languagesMap.executeOnKey(newLang, new RefCountDeltaEntryProcessor<>(-1)) : null);
+            rollbackQuietly(langDecApplied ? () -> languagesMap.executeOnKey(oldLang, new RefCountDeltaEntryProcessor<>(1)) : null);
+            throw e;
+        }
+    }
+
+    private static void rollbackQuietly(Runnable undo) {
+        if (undo == null) return;
+        try {
+            undo.run();
+        } catch (RuntimeException ignored) {
+            // Best-effort facet rollback
         }
     }
 

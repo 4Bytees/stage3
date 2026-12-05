@@ -4,6 +4,7 @@ upstream search_backend {
 {{- range $worker := $workers }}
     server {{ $worker.Address }}:{{ $worker.Port }} max_fails=1 fail_timeout=2s;
 {{- end }}
+    keepalive 32;
 {{- else }}
     server 127.0.0.1:9 down;
 {{- end }}

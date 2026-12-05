@@ -1,3 +1,4 @@
+import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSearchEndpoint,
@@ -7,7 +8,7 @@ import {
   searchBooks,
   SearchApiError,
 } from '../api/client';
-import { computeWorkerDistribution } from '../hooks/useLiveProbe';
+import { computeWorkerDistribution, useLiveProbe } from '../hooks/useLiveProbe';
 import { DEFAULT_SEARCH_PARAMS } from '../types/search';
 
 describe('API client & header telemetry contract', () => {
@@ -161,18 +162,19 @@ describe('API client & header telemetry contract', () => {
     expect(offline.status).toBe(0);
   });
 
-  it('computes worker routing distribution accurately across multiple replicas', () => {
+  it('computes worker routing distribution keeping newest X-Served-Version from newest-first traces', () => {
+    // traces buffer is newest-first ([latest, ..., oldest]) as produced by recordTrace
     const dist = computeWorkerDistribution([
       {
         endpoint: '/search?q=love',
         status: 200,
-        latencyMs: 10,
-        timestampIso: '2026-01-01T00:00:00Z',
-        requestId: 'r1',
-        nodeId: 'w3',
-        workerId: 'worker-w3',
-        nodeHost: 'w3',
-        servedVersion: '3',
+        latencyMs: 12,
+        timestampIso: '2026-01-01T00:00:02Z',
+        requestId: 'r3',
+        nodeId: 'w4',
+        workerId: 'worker-w4',
+        nodeHost: 'w4',
+        servedVersion: '4',
         ok: true,
       },
       {
@@ -190,13 +192,13 @@ describe('API client & header telemetry contract', () => {
       {
         endpoint: '/search?q=love',
         status: 200,
-        latencyMs: 12,
-        timestampIso: '2026-01-01T00:00:02Z',
-        requestId: 'r3',
-        nodeId: 'w4',
-        workerId: 'worker-w4',
-        nodeHost: 'w4',
-        servedVersion: '4',
+        latencyMs: 10,
+        timestampIso: '2026-01-01T00:00:00Z',
+        requestId: 'r1',
+        nodeId: 'w3',
+        workerId: 'worker-w3',
+        nodeHost: 'w3',
+        servedVersion: '3',
         ok: true,
       },
     ]);
@@ -212,6 +214,48 @@ describe('API client & header telemetry contract', () => {
       workerId: 'worker-w4',
       count: 1,
       avgLatencyMs: 12,
+      lastServedVersion: '4',
     });
+  });
+
+  it('prevents overlapping concurrent probeOnce() executions while a probe is in flight', async () => {
+    let resolveSlowHealth: ((res: Response) => void) | null = null;
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    // Initial mount health check resolves immediately
+    fetchMock.mockResolvedValueOnce(new Response('ok\n', { status: 200 }));
+
+    const { result, unmount } = renderHook(() => useLiveProbe(3_000));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Next probeOnce() hangs on /api/gateway/health until released
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSlowHealth = resolve;
+        })
+    );
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ languages: ['en'], years: [2024] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-Worker-Id': 'worker-w3', 'X-Served-Version': '5' },
+      })
+    );
+
+    await act(async () => {
+      const p1 = result.current.probeOnce();
+      // Trigger overlapping second call while first is still in flight — must be skipped by inFlightRef
+      const p2 = result.current.probeOnce();
+      // Only 1 initial mount call + 1 slow health call should have fired (NOT 2 overlapping probes)
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      resolveSlowHealth!(new Response('ok\n', { status: 200 }));
+      await Promise.all([p1, p2]);
+    });
+
+    // Initial mount (1) + probeOnce health (1) + probeOnce filters (1) = 3 total calls
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    unmount();
   });
 });

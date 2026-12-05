@@ -62,16 +62,27 @@ public final class WorkerApp {
     private final OutboxService outbox;
     private final AtomicLong lastFreshnessMs = new AtomicLong(-1L);
     private final ConsulServiceRegistrar consulRegistrar;
-    private boolean consulRegistered;
-    private ScheduledExecutorService publishLoop;
-    private Javalin javalin;
+    private final long consulReconcileIntervalMs;
+    private final Object consulLock = new Object();
+    private volatile boolean consulRegistered;
+    private volatile boolean httpStarted;
+    private volatile boolean stopped;
+    private volatile ScheduledExecutorService consulSyncLoop;
+    private volatile ScheduledExecutorService publishLoop;
+    private volatile Javalin javalin;
 
     public WorkerApp(WorkerConfig config, NodeIdentity identity, Coordination coordination, Object clusterHandle,
                      JmsSupplier jms, BookSource bookSource) throws Exception {
+        this(config, identity, coordination, clusterHandle, jms, bookSource, 2_000L);
+    }
+
+    WorkerApp(WorkerConfig config, NodeIdentity identity, Coordination coordination, Object clusterHandle,
+              JmsSupplier jms, BookSource bookSource, long consulReconcileIntervalMs) throws Exception {
         this.config = config;
         this.identity = identity;
         this.coordination = coordination;
         this.jms = jms;
+        this.consulReconcileIntervalMs = Math.max(100L, consulReconcileIntervalMs);
         if (!config.strictReady) {
             log.warn("READY_STRICT=false is deprecated and does not disable index-version readiness checks");
         }
@@ -128,13 +139,14 @@ public final class WorkerApp {
         roles.register(crawlRole);
         roles.register(indexRole);
         roles.register(searchRole);
+        roles.addChangeListener(active -> syncConsulWithSearchRole(active.contains(SystemConstants.ROLE_SEARCH), 1));
     }
 
     private DocumentStore createDocumentStore() {
         if ("file".equalsIgnoreCase(config.documentStore)) {
             return new FileDocumentStore(Path.of(config.datalakePath));
         }
-        return new KvDocumentStore(coordination.<Integer, DocumentRecord>map(SystemConstants.MAP_DOCUMENTS),
+        return new KvDocumentStore(coordination,
                 "hazelcast-imap (RAM, synchronous backups; documents are lost if every replica stops)");
     }
 
@@ -151,19 +163,73 @@ public final class WorkerApp {
     }
 
     public void start() {
+        stopped = false;
         javalin = Javalin.create(cfg -> cfg.showJavalinBanner = false);
         new WorkerRoutes(config, identity, coordination, roles, ledger, queue, documents, outbox, orchestrator,
                 rebuilder, backend, searchRole, jms, snapshotSupport, lastFreshnessMs).register(javalin);
         roles.watchAssignments();
         roles.setRoles(config.initialRoles);
         javalin.start(config.port);
-        if (consulRegistrar != null) {
-            consulRegistrar.register();
-            consulRegistered = true;
-        }
+        httpStarted = true;
         startPublishLoop();
+        if (consulRegistrar != null) {
+            syncConsulWithSearchRole(roles.isActive(SystemConstants.ROLE_SEARCH), 3);
+            startConsulReconcileLoop();
+        }
         log.info("Worker {} listening on port {} with roles {} (index backend {}, documents: {})",
                 effectiveWorkerId(), config.port, roles.activeRoles(), backend.name(), documents.describe());
+    }
+
+    private void startConsulReconcileLoop() {
+        consulSyncLoop = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "consul-reconciler");
+            t.setDaemon(true);
+            return t;
+        });
+        consulSyncLoop.scheduleWithFixedDelay(() -> {
+            if (stopped) return;
+            syncConsulWithSearchRole(roles.isActive(SystemConstants.ROLE_SEARCH), 1);
+        }, consulReconcileIntervalMs, consulReconcileIntervalMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void syncConsulWithSearchRole(boolean searchActive, int maxAttempts) {
+        if (consulRegistrar == null || !httpStarted || stopped) {
+            return;
+        }
+        synchronized (consulLock) {
+            if (stopped) return;
+            if (searchActive && !consulRegistered) {
+                for (int attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
+                    if (stopped || !roles.isActive(SystemConstants.ROLE_SEARCH)) return;
+                    try {
+                        consulRegistrar.register();
+                        consulRegistered = true;
+                        log.info("Registered worker {} in Consul (search role active)", effectiveWorkerId());
+                        return;
+                    } catch (RuntimeException e) {
+                        log.warn("Consul register attempt {}/{} failed for worker {}: {}",
+                                attempt, maxAttempts, effectiveWorkerId(), e.toString());
+                        if (attempt < maxAttempts) {
+                            try {
+                                Thread.sleep(250L * attempt);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else if (!searchActive && consulRegistered) {
+                try {
+                    consulRegistrar.deregister();
+                    consulRegistered = false;
+                    log.info("Deregistered worker {} from Consul (search role inactive)", effectiveWorkerId());
+                } catch (RuntimeException e) {
+                    log.warn("Could not deregister worker {} from Consul on role change: {}",
+                            effectiveWorkerId(), e.toString());
+                }
+            }
+        }
     }
 
     private void startPublishLoop() {
@@ -191,26 +257,46 @@ public final class WorkerApp {
     }
 
     public void stop() {
-        if (consulRegistered) {
-            try {
-                consulRegistrar.deregister();
-            } catch (RuntimeException e) {
-                log.warn("Could not deregister worker {} from Consul: {}", effectiveWorkerId(), e.toString());
+        stopped = true;
+        ScheduledExecutorService consulLoop = consulSyncLoop;
+        if (consulLoop != null) {
+            consulLoop.shutdownNow();
+        }
+        synchronized (consulLock) {
+            if (consulRegistered && consulRegistrar != null) {
+                try {
+                    consulRegistrar.deregister();
+                } catch (RuntimeException e) {
+                    log.warn("Could not deregister worker {} from Consul: {}", effectiveWorkerId(), e.toString());
+                }
+                consulRegistered = false;
             }
-            consulRegistered = false;
         }
         try {
             roles.stopAll();
         } catch (RuntimeException e) {
             log.warn("Error stopping roles: {}", e.toString());
         }
-        if (javalin != null) {
-            javalin.stop();
+        Javalin server = javalin;
+        if (server != null) {
+            server.stop();
         }
-        if (publishLoop != null) publishLoop.shutdownNow();
+        ScheduledExecutorService pubLoop = publishLoop;
+        if (pubLoop != null) {
+            pubLoop.shutdownNow();
+        }
         rebuilder.shutdown();
         backend.close();
         jms.close();
+    }
+
+    boolean isPublishLoopActive() {
+        ScheduledExecutorService pubLoop = publishLoop;
+        return pubLoop != null && !pubLoop.isShutdown();
+    }
+
+    boolean isConsulRegistered() {
+        return consulRegistered;
     }
 
     private String effectiveWorkerId() {

@@ -10,7 +10,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -30,13 +32,13 @@ public final class VerifyWorkersAndRolesCommand {
             System.out.println("Usage: java -jar devops-integration-test.jar verify-workers-roles --workers-json <path> [options]");
             System.out.println("Options:");
             System.out.println("  --workers-json <path>   JSON config listing ingest, index, search, and role_worker endpoints");
-            System.out.println("  --roles <csv>           Temporary roles applied during in-place role test (default: search)");
+            System.out.println("  --roles <csv>           Temporary roles for in-place role test (default: auto-selected opposite of active roles)");
             System.out.println("  --run-id <id>           Run identifier (default: UTC timestamp)");
             System.out.println("  --runs-dir <path>       Output root directory (default: results/runs)");
             return 0;
         }
         Path workersJson = Path.of(parser.require("workers-json"));
-        List<String> tempRoles = parser.getCsvList("roles", "search");
+        List<String> requestedTempRoles = parser.getCsvList("roles", "");
         String runId = parser.get("run-id", RunArtifacts.newRunId());
         Path runsRoot = Path.of(parser.get("runs-dir", RunArtifacts.DEFAULT_RUNS_ROOT.toString()));
         Path outDir = RunArtifacts.runDir(runsRoot, runId);
@@ -67,18 +69,30 @@ public final class VerifyWorkersAndRolesCommand {
         if (roleWorkerObj instanceof Map<?, ?> rw) {
             String baseUrl = DevopsHttp.stripTrailingSlash(String.valueOf(rw.get("base_url")));
             DevopsHttp.Response beforeResp = http.get(baseUrl + "/internal/roles", Duration.ofSeconds(10));
-            List<String> originalRoles = beforeResp.bodyAsMap() != null && beforeResp.bodyAsMap().get("active") instanceof List<?> l
-                    ? l.stream().map(String::valueOf).toList() : List.of("search");
-            DevopsHttp.Response applyResp = http.post(baseUrl + "/internal/roles", Map.of("roles", tempRoles), Duration.ofSeconds(10));
-            DevopsHttp.Response verifyResp = http.get(baseUrl + "/internal/roles", Duration.ofSeconds(10));
-            DevopsHttp.Response restoreResp = http.post(baseUrl + "/internal/roles", Map.of("roles", originalRoles), Duration.ofSeconds(10));
+            if (!beforeResp.is2xx() || beforeResp.bodyAsMap() == null
+                    || !(beforeResp.bodyAsMap().get("active") instanceof List<?> activeList)) {
+                throw new IllegalStateException("Could not read current roles from " + baseUrl
+                        + "/internal/roles: HTTP " + beforeResp.status() + " " + beforeResp.error());
+            }
+            List<String> originalRoles = activeList.stream().map(String::valueOf).toList();
+            List<String> tempRoles = resolveTemporaryRoles(originalRoles, requestedTempRoles);
+
+            DevopsHttp.Response applyResp;
+            DevopsHttp.Response verifyResp;
+            DevopsHttp.Response restoreResp = null;
+            try {
+                applyResp = http.post(baseUrl + "/internal/roles", Map.of("roles", tempRoles), Duration.ofSeconds(10));
+                verifyResp = http.get(baseUrl + "/internal/roles", Duration.ofSeconds(10));
+            } finally {
+                restoreResp = http.post(baseUrl + "/internal/roles", Map.of("roles", originalRoles), Duration.ofSeconds(10));
+            }
 
             roleChangeEvidence.put("target", baseUrl);
             roleChangeEvidence.put("original_roles", originalRoles);
             roleChangeEvidence.put("temporary_roles", tempRoles);
             roleChangeEvidence.put("apply_http_status", applyResp.status());
             roleChangeEvidence.put("verified_roles", verifyResp.bodyAsMap() != null ? verifyResp.bodyAsMap().get("active") : null);
-            roleChangeEvidence.put("restore_http_status", restoreResp.status());
+            roleChangeEvidence.put("restore_http_status", restoreResp != null ? restoreResp.status() : null);
         }
 
         Map<String, Object> root = new LinkedHashMap<>();
@@ -106,13 +120,44 @@ public final class VerifyWorkersAndRolesCommand {
         return 0;
     }
 
+    static List<String> resolveTemporaryRoles(List<String> originalRoles, List<String> requestedTempRoles) {
+        Set<String> originalSet = normalizeRoles(originalRoles);
+        Set<String> requestedSet = normalizeRoles(requestedTempRoles);
+        if (!requestedSet.isEmpty()) {
+            if (requestedSet.equals(originalSet)) {
+                throw new IllegalArgumentException(
+                        "Requested temporary --roles " + requestedSet + " matches current active roles " + originalSet
+                                + "; choose a different role set to verify an actual live role transition");
+            }
+            return List.copyOf(requestedSet);
+        }
+        return originalSet.contains("search") ? List.of("crawl", "index") : List.of("search");
+    }
+
+    private static Set<String> normalizeRoles(List<String> raw) {
+        Set<String> out = new LinkedHashSet<>();
+        if (raw == null) return out;
+        for (String r : raw) {
+            if (r != null && !r.isBlank()) {
+                out.add(r.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return out;
+    }
+
     private static Map<String, Object> executeOp(DevopsHttp http, Map<String, Object> worker, String task,
                                                  String method, String path, Object payload) {
         String baseUrl = DevopsHttp.stripTrailingSlash(String.valueOf(worker.get("base_url")));
         int timeoutSec = intVal(worker.get("timeout"), 60);
         String reqId = "matrix-" + RunArtifacts.newRunId();
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Request-Id", reqId);
+        if ("search".equals(task)) {
+            // Ensure search evidence is recorded in /internal/ledger/matrix even when TRACE_SEARCH=false in cluster profiles
+            headers.put("X-Trace", "1");
+        }
         DevopsHttp.Response resp = http.request(method, baseUrl + path, payload,
-                Map.of("X-Request-Id", reqId), Duration.ofSeconds(timeoutSec));
+                headers, Duration.ofSeconds(timeoutSec));
         Map<String, Object> body = resp.bodyAsMap();
         String taskId = body != null && body.get("task_id") != null ? String.valueOf(body.get("task_id")) : "";
         String respReqId = resp.header("X-Request-Id");

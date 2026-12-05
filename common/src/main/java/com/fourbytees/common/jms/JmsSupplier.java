@@ -34,7 +34,7 @@ public class JmsSupplier {
                 Env.getLong("JMS_REDELIVERY_INITIAL_DELAY_MS", 500),
                 Env.getDouble("JMS_REDELIVERY_BACKOFF_MULTIPLIER", 2.0),
                 Env.getLong("JMS_REDELIVERY_MAX_DELAY_MS", 10_000),
-                Env.getInt("JMS_REDELIVERY_MAXIMUM_REDELIVERIES", -1));
+                Env.getInt("JMS_REDELIVERY_MAXIMUM_REDELIVERIES", 10));
     }
 
     public JmsSupplier(String url, long initialDelayMs, double backoff, long maxDelayMs, int maxRedeliveries) {
