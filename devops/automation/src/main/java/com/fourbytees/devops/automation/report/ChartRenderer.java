@@ -188,8 +188,15 @@ public final class ChartRenderer {
             for (Map<String, Object> s : LatexTableWriter.asMapList(b.get("resource_samples"))) {
                 if (s.get("error") != null && !String.valueOf(s.get("error")).isBlank()) continue;
                 String sampleScaling = str(s.getOrDefault("scaling_configuration", runScaling));
+                if (sampleScaling.isBlank() || "unspecified".equalsIgnoreCase(sampleScaling)) {
+                    sampleScaling = runScaling;
+                }
+                String host = str(s.get("host")).trim();
                 String container = str(s.getOrDefault("container", "unknown"));
-                String key = design + " " + sampleScaling + " " + container;
+                String target = (!host.isEmpty() && !"localhost".equalsIgnoreCase(host))
+                        ? host + "/" + container
+                        : container;
+                String key = design + " " + sampleScaling + " " + target;
                 cpuByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(dbl(s.get("cpu_percent")));
                 memByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(dbl(s.get("mem_working_set_mib")));
             }

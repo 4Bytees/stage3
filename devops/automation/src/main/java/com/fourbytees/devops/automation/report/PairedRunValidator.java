@@ -54,8 +54,77 @@ public final class PairedRunValidator {
                             "Parameter mismatch on '" + key + "': design-a=" + valA + " vs design-b=" + valB));
                 }
             }
+            if (paramsA.containsKey("search_queries") && paramsB.containsKey("search_queries")) {
+                Object qA = normalizeParam(paramsA.get("search_queries"));
+                Object qB = normalizeParam(paramsB.get("search_queries"));
+                if (!Objects.equals(qA, qB)) {
+                    issues.add(new PairingIssue(scaling,
+                            "Parameter mismatch on 'search_queries': design-a=" + qA + " vs design-b=" + qB));
+                }
+            }
+            validateExpectedQueryEquivalence(scaling,
+                    asMap(designA.get("expected_query_results")),
+                    asMap(designB.get("expected_query_results")),
+                    issues);
         }
         return issues;
+    }
+
+    private record QueryExpectation(long total, List<Long> bookIds) {}
+
+    private static void validateExpectedQueryEquivalence(String scaling,
+                                                         Map<String, Object> eqA,
+                                                         Map<String, Object> eqB,
+                                                         List<PairingIssue> issues) {
+        if (eqA == null || eqB == null) {
+            return;
+        }
+        Map<String, QueryExpectation> mapA = extractQueryExpectations(eqA);
+        Map<String, QueryExpectation> mapB = extractQueryExpectations(eqB);
+        if (mapA.isEmpty() && mapB.isEmpty()) {
+            return;
+        }
+        if (!mapA.keySet().equals(mapB.keySet())) {
+            issues.add(new PairingIssue(scaling,
+                    "Equivalence query set mismatch: design-a=" + mapA.keySet() + " vs design-b=" + mapB.keySet()));
+        }
+        for (Map.Entry<String, QueryExpectation> entry : mapA.entrySet()) {
+            String term = entry.getKey();
+            QueryExpectation a = entry.getValue();
+            QueryExpectation b = mapB.get(term);
+            if (b == null) continue;
+            if (a.total() != b.total() || !Objects.equals(a.bookIds(), b.bookIds())) {
+                issues.add(new PairingIssue(scaling,
+                        "Search equivalence mismatch for query '" + term + "': design-a(total=" + a.total()
+                                + ", ids=" + a.bookIds().size() + ") vs design-b(total=" + b.total()
+                                + ", ids=" + b.bookIds().size() + ")"));
+            }
+        }
+    }
+
+    private static Map<String, QueryExpectation> extractQueryExpectations(Map<String, Object> doc) {
+        Map<String, QueryExpectation> result = new LinkedHashMap<>();
+        if (!(doc.get("queries") instanceof List<?> list)) {
+            return result;
+        }
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            Object qObj = m.get("query");
+            if (qObj == null) continue;
+            String term = String.valueOf(qObj);
+            long total = m.get("total") instanceof Number n ? n.longValue() : 0L;
+            List<Long> ids = new ArrayList<>();
+            if (m.get("book_ids") instanceof List<?> idList) {
+                for (Object id : idList) {
+                    if (id instanceof Number n) {
+                        ids.add(n.longValue());
+                    }
+                }
+            }
+            ids.sort(Long::compareTo);
+            result.put(term, new QueryExpectation(total, ids));
+        }
+        return result;
     }
 
     @SuppressWarnings("unchecked")

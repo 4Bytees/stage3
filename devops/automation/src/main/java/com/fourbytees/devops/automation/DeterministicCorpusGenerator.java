@@ -3,7 +3,10 @@ package com.fourbytees.devops.automation;
 import com.fourbytees.common.parser.BodyTokenizer;
 import com.fourbytees.devops.monitor.RunArtifacts;
 
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * Generates deterministic, realistic Gutenberg-compatible plain-text documents with configurable
@@ -58,6 +61,43 @@ public final class DeterministicCorpusGenerator {
         return "idtermx" + RunArtifacts.base26Slug(bookId);
     }
 
+    public static String vocabularyTermForIndex(int index) {
+        if (index < 0) {
+            throw new IllegalArgumentException("Vocabulary index must be non-negative: " + index);
+        }
+        return "lex" + RunArtifacts.base26Slug(index + 1) + "term";
+    }
+
+    /**
+     * Returns a deterministic mix of frequent, medium, and rare vocabulary terms present in the
+     * Zipf-skewed synthetic corpus so search benchmarks distribute load across Hazelcast partitions
+     * and avoid single-term SQLite page-cache bias.
+     */
+    public List<String> defaultBenchmarkQueries() {
+        return defaultBenchmarkQueries(vocabSize);
+    }
+
+    public static List<String> defaultBenchmarkQueries(int vocabSize) {
+        int clampedVocab = Math.max(20, vocabSize);
+        Set<String> terms = new LinkedHashSet<>();
+        terms.add("commonterm");
+        int[] indices = new int[] {
+                0,
+                1,
+                Math.min(clampedVocab - 1, 5),
+                Math.min(clampedVocab - 1, Math.max(2, (int) Math.round(clampedVocab * 0.025))),
+                Math.min(clampedVocab - 1, Math.max(3, (int) Math.round(clampedVocab * 0.05))),
+                Math.min(clampedVocab - 1, Math.max(4, (int) Math.round(clampedVocab * 0.125))),
+                Math.min(clampedVocab - 1, Math.max(5, (int) Math.round(clampedVocab * 0.25))),
+                Math.min(clampedVocab - 1, Math.max(6, (int) Math.round(clampedVocab * 0.50))),
+                Math.min(clampedVocab - 1, Math.max(7, (int) Math.round(clampedVocab * 0.75)))
+        };
+        for (int idx : indices) {
+            terms.add(vocabularyTermForIndex(idx));
+        }
+        return List.copyOf(terms);
+    }
+
     public String generateBook(int bookId) {
         if (bookId <= 0) {
             throw new IllegalArgumentException("bookId must be positive");
@@ -110,7 +150,7 @@ public final class DeterministicCorpusGenerator {
     private static String[] buildVocabulary(int size) {
         String[] vocab = new String[size];
         for (int i = 0; i < size; i++) {
-            vocab[i] = "lex" + RunArtifacts.base26Slug(i + 1) + "term";
+            vocab[i] = vocabularyTermForIndex(i);
         }
         return vocab;
     }

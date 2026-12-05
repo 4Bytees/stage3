@@ -8,8 +8,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -42,11 +44,125 @@ public final class RunLoader {
             Map<String, Object> matrix = RunArtifacts.readJsonMap(runDir.resolve("worker-matrix.json"));
             Map<String, Object> chaos = RunArtifacts.readJsonMap(runDir.resolve("chaos.json"));
             Map<String, Object> discovery = RunArtifacts.readJsonMap(runDir.resolve("discovery-lifecycle.json"));
+            Map<String, Object> expectedQueries = RunArtifacts.readJsonMap(runDir.resolve("expected_query_results.json"));
+
+            if (benchmark != null) {
+                benchmark = new LinkedHashMap<>(benchmark);
+                benchmark.put("resource_samples", loadMergedResourceSamples(runDir, asMapList(benchmark.get("resource_samples"))));
+                if (expectedQueries != null && !benchmark.containsKey("expected_query_results")) {
+                    benchmark.put("expected_query_results", expectedQueries);
+                }
+            }
+            if (chaos != null) {
+                chaos = new LinkedHashMap<>(chaos);
+                chaos.put("resource_samples", loadMergedResourceSamples(runDir, asMapList(chaos.get("resource_samples"))));
+            }
             if (benchmark != null || matrix != null || chaos != null || discovery != null) {
                 runs.add(new LoadedRun(runId, benchmark, matrix, chaos, discovery));
             }
         }
         return runs;
+    }
+
+    /**
+     * Merges embedded {@code resource_samples} with all {@code resources.csv} and {@code resources-*.csv}
+     * files present in {@code runDir}, deduplicating by {@code (timestamp, host, container, phase)}.
+     * This supports multi-host lab collection where each physical PC runs {@code devops-monitor.jar resource-sampler}
+     * with {@code --host-label nodeN} without opening Docker TCP {@code :2375}.
+     */
+    public static List<Map<String, Object>> loadMergedResourceSamples(Path runDir,
+                                                                      List<Map<String, Object>> existingSamples)
+            throws IOException {
+        List<Map<String, Object>> merged = new ArrayList<>();
+        Set<String> seenKeys = new LinkedHashSet<>();
+
+        if (existingSamples != null) {
+            for (Map<String, Object> row : existingSamples) {
+                if (row == null) continue;
+                String key = sampleKey(row);
+                if (seenKeys.add(key)) {
+                    merged.add(row);
+                }
+            }
+        }
+
+        if (runDir == null || !Files.isDirectory(runDir)) {
+            return merged;
+        }
+
+        List<Path> csvFiles;
+        try (Stream<Path> stream = Files.list(runDir)) {
+            csvFiles = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> isResourceCsv(p.getFileName().toString()))
+                    .sorted(Comparator
+                            .comparing((Path p) -> !"resources.csv".equals(p.getFileName().toString()))
+                            .thenComparing(p -> p.getFileName().toString()))
+                    .toList();
+        }
+
+        for (Path csvFile : csvFiles) {
+            for (Map<String, String> rawRow : RunArtifacts.readCsv(csvFile)) {
+                Map<String, Object> typed = convertResourceCsvRow(rawRow);
+                String key = sampleKey(typed);
+                if (seenKeys.add(key)) {
+                    merged.add(typed);
+                }
+            }
+        }
+        return merged;
+    }
+
+    private static boolean isResourceCsv(String fileName) {
+        return "resources.csv".equals(fileName)
+                || (fileName.startsWith("resources-") && fileName.endsWith(".csv"));
+    }
+
+    private static Map<String, Object> convertResourceCsvRow(Map<String, String> raw) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("timestamp", raw.getOrDefault("timestamp", ""));
+        row.put("run_id", raw.getOrDefault("run_id", ""));
+        row.put("design", raw.getOrDefault("design", ""));
+        row.put("scaling_configuration", raw.getOrDefault("scaling_configuration", ""));
+        row.put("phase", raw.getOrDefault("phase", ""));
+        row.put("host", raw.getOrDefault("host", ""));
+        row.put("container", raw.getOrDefault("container", ""));
+        row.put("cpu_percent", parseDoubleOrZero(raw.get("cpu_percent")));
+        row.put("mem_working_set_mib", parseDoubleOrZero(raw.get("mem_working_set_mib")));
+        row.put("net_in_bytes", parseDoubleOrZero(raw.get("net_in_bytes")));
+        row.put("net_out_bytes", parseDoubleOrZero(raw.get("net_out_bytes")));
+        row.put("block_read_bytes", parseDoubleOrZero(raw.get("block_read_bytes")));
+        row.put("block_write_bytes", parseDoubleOrZero(raw.get("block_write_bytes")));
+        row.put("error", raw.getOrDefault("error", ""));
+        return row;
+    }
+
+    private static String sampleKey(Map<String, Object> row) {
+        return String.valueOf(row.getOrDefault("timestamp", "")) + '\t'
+                + String.valueOf(row.getOrDefault("host", "")) + '\t'
+                + String.valueOf(row.getOrDefault("container", "")) + '\t'
+                + String.valueOf(row.getOrDefault("phase", ""));
+    }
+
+    private static double parseDoubleOrZero(String raw) {
+        if (raw == null || raw.isBlank()) return 0.0;
+        try {
+            return Double.parseDouble(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0.0;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> asMapList(Object obj) {
+        if (!(obj instanceof List<?> list)) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> m) {
+                out.add((Map<String, Object>) m);
+            }
+        }
+        return out;
     }
 
     public static List<LoadedRun> mockRuns() {
