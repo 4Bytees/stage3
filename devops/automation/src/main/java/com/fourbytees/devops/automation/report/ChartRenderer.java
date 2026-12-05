@@ -45,11 +45,60 @@ public final class ChartRenderer {
 
     public static void renderAll(List<RunLoader.LoadedRun> runs, Path outputDir) throws IOException {
         Files.createDirectories(outputDir);
-        renderScalingChart(runs, outputDir.resolve("fig_scaling_throughput_latency.png"));
-        renderIndexingAndFreshnessChart(runs, outputDir.resolve("fig_indexing_and_freshness.png"));
-        renderIncrementalIndexingChart(runs, outputDir.resolve("fig_incremental_indexing_cost.png"));
-        renderResourceFootprintChart(runs, outputDir.resolve("fig_resource_footprint.png"));
+        List<RunLoader.LoadedRun> dedupedBenchmarks = selectLatestPerDesignAndScaling(runs);
+        renderScalingChart(dedupedBenchmarks, outputDir.resolve("fig_scaling_throughput_latency.png"));
+        renderIndexingAndFreshnessChart(dedupedBenchmarks, outputDir.resolve("fig_indexing_and_freshness.png"));
+        renderIncrementalIndexingChart(dedupedBenchmarks, outputDir.resolve("fig_incremental_indexing_cost.png"));
+        renderResourceFootprintChart(dedupedBenchmarks, outputDir.resolve("fig_resource_footprint.png"));
         renderChaosTimelineChart(runs, outputDir.resolve("fig_chaos_timeline.png"));
+    }
+
+    /**
+     * Deterministically deduplicates benchmark runs sharing the same {@code (design, scaling_configuration)}
+     * by selecting the most recent run (by {@code environment.captured_at_utc} then {@code run_id}),
+     * preventing XChart duplicate-series crashes when retried runs remain under {@code results/runs/}.
+     */
+    public static List<RunLoader.LoadedRun> selectLatestPerDesignAndScaling(List<RunLoader.LoadedRun> runs) {
+        Map<String, List<RunLoader.LoadedRun>> grouped = new LinkedHashMap<>();
+        for (RunLoader.LoadedRun run : runs) {
+            if (run == null || run.benchmark() == null) continue;
+            String design = str(run.benchmark().get("design"));
+            String scaling = str(run.benchmark().get("scaling_configuration"));
+            grouped.computeIfAbsent(design + "\t" + scaling, k -> new ArrayList<>()).add(run);
+        }
+
+        List<RunLoader.LoadedRun> selected = new ArrayList<>(grouped.size());
+        Comparator<RunLoader.LoadedRun> recencyOrder = Comparator
+                .comparing(ChartRenderer::benchmarkCapturedInstant)
+                .thenComparing(RunLoader.LoadedRun::runId);
+
+        for (Map.Entry<String, List<RunLoader.LoadedRun>> entry : grouped.entrySet()) {
+            List<RunLoader.LoadedRun> candidates = entry.getValue();
+            if (candidates.size() == 1) {
+                selected.add(candidates.get(0));
+            } else {
+                List<RunLoader.LoadedRun> ordered = candidates.stream().sorted(recencyOrder).toList();
+                RunLoader.LoadedRun latest = ordered.get(ordered.size() - 1);
+                List<String> ignored = ordered.subList(0, ordered.size() - 1).stream()
+                        .map(RunLoader.LoadedRun::runId).toList();
+                String[] parts = entry.getKey().split("\t", 2);
+                System.err.printf(
+                        "WARN [ChartRenderer]: multiple benchmark runs for (%s, %s); selected latest '%s', ignored %s%n",
+                        parts[0], parts.length > 1 ? parts[1] : "", latest.runId(), ignored);
+                selected.add(latest);
+            }
+        }
+        return sortedBenchmarkRuns(selected);
+    }
+
+    private static Instant benchmarkCapturedInstant(RunLoader.LoadedRun run) {
+        if (run == null || run.benchmark() == null) return Instant.EPOCH;
+        Object envObj = run.benchmark().get("environment");
+        if (envObj instanceof Map<?, ?> env) {
+            Instant parsed = parseInstant(str(env.get("captured_at_utc")));
+            if (parsed != null) return parsed;
+        }
+        return Instant.EPOCH;
     }
 
     private static void renderScalingChart(List<RunLoader.LoadedRun> runs, Path out) throws IOException {

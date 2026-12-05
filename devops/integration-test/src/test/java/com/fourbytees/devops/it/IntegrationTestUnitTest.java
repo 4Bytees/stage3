@@ -162,6 +162,21 @@ class IntegrationTestUnitTest {
         }
     }
 
+    @Test
+    void verifyWorkersAndRolesEnforcesRealRoleTransitionAndRejectsNoOp() {
+        assertEquals(List.of("crawl", "index"),
+                VerifyWorkersAndRolesCommand.resolveTemporaryRoles(List.of("search"), List.of()));
+        assertEquals(List.of("search"),
+                VerifyWorkersAndRolesCommand.resolveTemporaryRoles(List.of("crawl", "index"), List.of()));
+        assertEquals(List.of("crawl"),
+                VerifyWorkersAndRolesCommand.resolveTemporaryRoles(List.of("search"), List.of("crawl")));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                VerifyWorkersAndRolesCommand.resolveTemporaryRoles(List.of("search"), List.of("search")));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                VerifyWorkersAndRolesCommand.resolveTemporaryRoles(List.of("crawl", "index"), List.of("index", "crawl")));
+    }
+
     private static void respond(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws java.io.IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json");

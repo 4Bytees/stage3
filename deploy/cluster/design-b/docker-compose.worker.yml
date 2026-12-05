@@ -26,6 +26,7 @@ services:
       HZ_INDEX_BACKUP_COUNT: ${HZ_INDEX_BACKUP_COUNT:-1}
       HZ_INDEX_MIN_MEMBERS: ${HZ_INDEX_MIN_MEMBERS:-1}
       READY_VERSION_TOLERANCE: ${READY_VERSION_TOLERANCE:-0}
+      TRACE_SEARCH: ${TRACE_SEARCH:-false}
       DOCUMENT_STORE: hazelcast
       INDEX_BACKEND: hazelcast
       GUTENBERG_URL_TEMPLATE: ${GUTENBERG_URL_TEMPLATE:-https://www.gutenberg.org/cache/epub/%d/pg%d.txt}

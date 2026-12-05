@@ -21,8 +21,17 @@ java -jar devops/integration-test/target/devops-integration-test.jar verify-work
 ```
 
 Captures `X-Worker-Id`, `X-Node-Host`, `X-Served-Version`, `X-Request-Id`, and `task_id` across
-ingest, index, and search operations, applies a live in-place role reassignment, restores the
-original roles, and writes `worker-matrix.{json,csv,md}` under `results/runs/<run_id>/`.
+ingest, index, and search operations (automatically sending `X-Trace: 1` on search checks so
+`/internal/ledger/matrix` captures search attribution even when `TRACE_SEARCH=false`), applies a
+real live in-place role reassignment (defaulting to the opposite of the target worker's active
+roles and rejecting no-op `--roles`), restores the original roles in a `finally` block, and writes
+`worker-matrix.{json,csv,md}` under `results/runs/<run_id>/`.
+
+> **Note on `TRACE_SEARCH` in multi-host profiles:** `deploy/cluster/` Compose profiles default to
+> `TRACE_SEARCH=false` so sustained search throughput benchmarks do not incur an extra Hazelcast
+> `IMap.put` to `task-ledger` on every query. To record every search request in
+> `/internal/ledger/matrix` during functional demos, either send `-H "X-Trace: 1"` (done
+> automatically by `verify-workers-roles`) or set `TRACE_SEARCH=true` in `.env.node*.example`.
 
 ## 2. Discovery and readiness lifecycle
 

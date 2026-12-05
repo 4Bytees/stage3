@@ -32,6 +32,7 @@ services:
       SNAPSHOT_DIR: /data/snapshots
       READY_VERSION_TOLERANCE: ${READY_VERSION_TOLERANCE:-0}
       PUBLISH_INTERVAL_MS: ${PUBLISH_INTERVAL_MS:-15000}
+      TRACE_SEARCH: ${TRACE_SEARCH:-false}
     ports:
       - "${PORT:-7081}:${PORT:-7081}"
       - "${HZ_PORT:-5701}:${HZ_PORT:-5701}"
