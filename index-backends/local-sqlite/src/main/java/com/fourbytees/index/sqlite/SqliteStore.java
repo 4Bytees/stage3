@@ -3,6 +3,7 @@ package com.fourbytees.index.sqlite;
 import com.fourbytees.common.error.StorageException;
 import com.fourbytees.common.model.BookMetadata;
 import com.google.gson.Gson;
+import org.sqlite.SQLiteConfig;
 
 import java.io.File;
 import java.io.IOException;
@@ -18,17 +19,29 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 
 /** Schema and write operations of one SQLite index file (Stage 2 SqliteRepository, without Hazelcast). */
 public class SqliteStore {
+    static final int BUSY_TIMEOUT_MS = 30_000;
+
     private final String dbFilePath;
     private final String jdbcUrl;
+    private final Properties connectionProps;
     private final Gson gson = new Gson();
 
     public SqliteStore(String dbFilePath) {
         this.dbFilePath = dbFilePath;
         this.jdbcUrl = "jdbc:sqlite:" + dbFilePath;
+        SQLiteConfig cfg = new SQLiteConfig();
+        cfg.setBusyTimeout(BUSY_TIMEOUT_MS);
+        cfg.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
+        this.connectionProps = cfg.toProperties();
         init();
+    }
+
+    Connection openConnection() throws SQLException {
+        return DriverManager.getConnection(jdbcUrl, connectionProps);
     }
 
     public String path() {
@@ -40,7 +53,8 @@ public class SqliteStore {
         if (file.getParentFile() != null) {
             file.getParentFile().mkdirs();
         }
-        try (Connection conn = DriverManager.getConnection(jdbcUrl); Statement stmt = conn.createStatement()) {
+        try (Connection conn = openConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=" + BUSY_TIMEOUT_MS + ";");
             stmt.execute("PRAGMA journal_mode=WAL;");
             stmt.execute("PRAGMA synchronous=NORMAL;");
             stmt.execute("CREATE TABLE IF NOT EXISTS books ("
@@ -48,6 +62,7 @@ public class SqliteStore {
             stmt.execute("CREATE TABLE IF NOT EXISTS postings ("
                     + "term TEXT, book_id INTEGER, freq INTEGER, positions TEXT, PRIMARY KEY (term, book_id));");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_postings_term ON postings(term);");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_postings_book_id ON postings(book_id);");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize SQLite schema at " + dbFilePath, e);
         }
@@ -55,7 +70,7 @@ public class SqliteStore {
 
     /** Idempotent: previous rows of the book are replaced in a single transaction. */
     public void saveBookIndex(BookMetadata meta, Map<String, List<Integer>> postings) throws SQLException {
-        try (Connection conn = DriverManager.getConnection(jdbcUrl)) {
+        try (Connection conn = openConnection()) {
             conn.setAutoCommit(false);
             try {
                 try (PreparedStatement delPost = conn.prepareStatement("DELETE FROM postings WHERE book_id = ?");
@@ -103,8 +118,8 @@ public class SqliteStore {
      * old or the new content, never a partial index.
      */
     public void replaceContentsFrom(String sourceDbFilePath) throws SQLException {
-        try (Connection conn = DriverManager.getConnection(jdbcUrl); Statement stmt = conn.createStatement()) {
-            stmt.execute("PRAGMA busy_timeout=30000;");
+        try (Connection conn = openConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=" + BUSY_TIMEOUT_MS + ";");
             try (PreparedStatement attach = conn.prepareStatement("ATTACH DATABASE ? AS replacement")) {
                 attach.setString(1, sourceDbFilePath);
                 attach.execute();
@@ -139,7 +154,7 @@ public class SqliteStore {
     }
 
     public int booksCount() {
-        try (Connection conn = DriverManager.getConnection(jdbcUrl);
+        try (Connection conn = openConnection();
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM books")) {
             return rs.next() ? rs.getInt(1) : 0;
