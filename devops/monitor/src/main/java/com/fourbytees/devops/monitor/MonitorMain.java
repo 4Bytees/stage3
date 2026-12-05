@@ -50,9 +50,10 @@ public final class MonitorMain {
             System.out.println("Options:");
             System.out.println("  --containers <c1,c2,...>          Local Docker container names to sample");
             System.out.println("  --remote-docker-urls <u1,u2,...>  Optional remote Docker Engine HTTP URLs (e.g. http://host:2375)");
-            System.out.println("  --design <design-a|design-b>      Design label recorded in resources.csv (default: unknown)");
+            System.out.println("  --design <design-a|design-b>      Design label recorded in resources CSV (default: unknown)");
             System.out.println("  --scaling-configuration <cfg>     Scaling config label (default: unspecified)");
             System.out.println("  --phase <name>                    Phase label (default: manual)");
+            System.out.println("  --host-label <label>              Optional physical host label (writes resources-<label>.csv)");
             System.out.println("  --duration-seconds <int>          Sampling duration in seconds (default: 15)");
             System.out.println("  --interval-ms <long>              Poll interval in ms (default: 1000)");
             System.out.println("  --run-id <id>                     Run identifier (default: UTC timestamp)");
@@ -68,20 +69,23 @@ public final class MonitorMain {
         String design = parser.get("design", "unknown");
         String scaling = parser.get("scaling-configuration", "unspecified");
         String phase = parser.get("phase", "manual");
+        String hostLabel = parser.get("host-label", "");
         int durationSeconds = parser.getInt("duration-seconds", 15);
         long intervalMs = parser.getLong("interval-ms", 1000L);
         String runId = parser.get("run-id", RunArtifacts.newRunId());
         Path runsRoot = Path.of(parser.get("runs-dir", RunArtifacts.DEFAULT_RUNS_ROOT.toString()));
 
-        try (ResourceSampler sampler = new ResourceSampler(containers, remotes, runId, design, scaling, intervalMs)) {
+        try (ResourceSampler sampler = new ResourceSampler(
+                containers, remotes, runId, design, scaling, intervalMs, hostLabel)) {
             sampler.setPhase(phase);
             sampler.start();
             Thread.sleep(durationSeconds * 1000L);
             sampler.stop();
             Path outDir = RunArtifacts.runDir(runsRoot, runId);
+            Path outFile = outDir.resolve(ResourceSampler.outputFileName(hostLabel));
             List<java.util.Map<String, Object>> rows = sampler.samples().stream().map(ResourceSample::toRow).toList();
-            RunArtifacts.writeCsv(outDir.resolve("resources.csv"), ResourceSample.CSV_COLUMNS, rows);
-            System.out.println("Wrote " + rows.size() + " resource samples to " + outDir.resolve("resources.csv"));
+            RunArtifacts.writeCsv(outFile, ResourceSample.CSV_COLUMNS, rows);
+            System.out.println("Wrote " + rows.size() + " resource samples to " + outFile);
         }
         return 0;
     }
@@ -91,6 +95,6 @@ public final class MonitorMain {
         System.out.println("Commands:");
         System.out.println("  task-matrix       Query /internal/ledger/matrix and render ASCII/CSV matrix");
         System.out.println("  cluster-watch     Poll /ready, /whoami, and /internal/diagnostics/cluster");
-        System.out.println("  resource-sampler  Collect concurrent CPU/mem/network samples to results/runs/<run_id>/resources.csv");
+        System.out.println("  resource-sampler  Collect concurrent CPU/mem/network samples to results/runs/<run_id>/resources[-<host>].csv");
     }
 }

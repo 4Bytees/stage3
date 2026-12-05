@@ -34,6 +34,7 @@ public final class ResourceSampler implements AutoCloseable {
     private final String design;
     private final String scalingConfiguration;
     private final long intervalMs;
+    private final String hostLabel;
     private final DevopsHttp http = new DevopsHttp(Duration.ofSeconds(3));
 
     private final AtomicReference<String> currentPhase = new AtomicReference<>("idle");
@@ -43,12 +44,34 @@ public final class ResourceSampler implements AutoCloseable {
 
     public ResourceSampler(List<String> localContainers, List<String> remoteDockerUrls,
                            String runId, String design, String scalingConfiguration, long intervalMs) {
+        this(localContainers, remoteDockerUrls, runId, design, scalingConfiguration, intervalMs, null);
+    }
+
+    public ResourceSampler(List<String> localContainers, List<String> remoteDockerUrls,
+                           String runId, String design, String scalingConfiguration, long intervalMs,
+                           String hostLabel) {
         this.localContainers = localContainers != null ? List.copyOf(localContainers) : List.of();
         this.remoteDockerUrls = remoteDockerUrls != null ? List.copyOf(remoteDockerUrls) : List.of();
         this.runId = runId;
         this.design = design;
         this.scalingConfiguration = scalingConfiguration;
         this.intervalMs = Math.max(250L, intervalMs);
+        this.hostLabel = (hostLabel == null || hostLabel.isBlank()) ? "localhost" : hostLabel.trim();
+    }
+
+    public String hostLabel() {
+        return hostLabel;
+    }
+
+    public static String outputFileName(String hostLabel) {
+        if (hostLabel == null || hostLabel.isBlank()) {
+            return "resources.csv";
+        }
+        String sanitized = hostLabel.trim().replaceAll("[^A-Za-z0-9._-]+", "_");
+        if (sanitized.isBlank() || ".".equals(sanitized) || "..".equals(sanitized)) {
+            return "resources.csv";
+        }
+        return "resources-" + sanitized + ".csv";
     }
 
     public void setPhase(String phase) {
@@ -126,16 +149,16 @@ public final class ResourceSampler implements AutoCloseable {
             boolean exited = proc.waitFor(10, TimeUnit.SECONDS);
             if (!exited) {
                 proc.destroyForcibly();
-                samples.add(errorSample(phase, "localhost", "", "docker stats timed out"));
+                samples.add(errorSample(phase, hostLabel, "", "docker stats timed out"));
                 return;
             }
             if (proc.exitValue() != 0) {
                 String err = new String(proc.getErrorStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-                samples.add(errorSample(phase, "localhost", "", err.isEmpty() ? "docker stats failed" : err));
+                samples.add(errorSample(phase, hostLabel, "", err.isEmpty() ? "docker stats failed" : err));
                 return;
             }
             for (String line : lines) {
-                ResourceSample parsed = parseDockerStatsJsonLine(line, runId, design, scalingConfiguration, phase, "localhost");
+                ResourceSample parsed = parseDockerStatsJsonLine(line, runId, design, scalingConfiguration, phase, hostLabel);
                 if (parsed != null) {
                     samples.add(parsed);
                 }
@@ -143,7 +166,7 @@ public final class ResourceSampler implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            samples.add(errorSample(phase, "localhost", "", e.getMessage()));
+            samples.add(errorSample(phase, hostLabel, "", e.getMessage()));
         }
     }
 

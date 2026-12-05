@@ -88,4 +88,29 @@ class MonitorUnitTest {
             assertEquals(0, MonitorMain.dispatch(new String[] {cmd, "-h"}), cmd + " -h");
         }
     }
+
+    @Test
+    void resourceSamplerHostLabelFormatsOutputFileNameAndRecordsNetworkColumns() {
+        assertEquals("resources.csv", ResourceSampler.outputFileName(null));
+        assertEquals("resources.csv", ResourceSampler.outputFileName(""));
+        assertEquals("resources.csv", ResourceSampler.outputFileName("   "));
+        assertEquals("resources-node2.csv", ResourceSampler.outputFileName("node2"));
+        assertEquals("resources-node_3_lab.csv", ResourceSampler.outputFileName("node 3/lab"));
+
+        ResourceSampler defaultSampler = new ResourceSampler(List.of(), List.of(), "r1", "design-a", "4n", 1000L);
+        assertEquals("localhost", defaultSampler.hostLabel());
+        ResourceSampler labeledSampler = new ResourceSampler(List.of(), List.of(), "r1", "design-a", "4n", 1000L, "node2");
+        assertEquals("node2", labeledSampler.hostLabel());
+
+        assertTrue(ResourceSample.CSV_COLUMNS.containsAll(
+                List.of("host", "container", "cpu_percent", "mem_working_set_mib", "net_in_bytes", "net_out_bytes")));
+
+        String json = "{\"Name\":\"design-a-worker-1\",\"CPUPerc\":\"19.5%\",\"MemUsage\":\"384MiB / 2GiB\",\"NetIO\":\"1.5MB / 2.5MB\",\"BlockIO\":\"0B / 0B\"}";
+        ResourceSample sample = ResourceSampler.parseDockerStatsJsonLine(
+                json, "r1", "design-a", "4n", "search_c8", "node2");
+        assertNotNull(sample);
+        assertEquals("node2", sample.host());
+        assertEquals(1_500_000.0, sample.netInBytes(), 1.0);
+        assertEquals(2_500_000.0, sample.netOutBytes(), 1.0);
+    }
 }
