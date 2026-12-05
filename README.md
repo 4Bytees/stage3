@@ -19,8 +19,9 @@ benchmarking, chaos testing, and pure-Java 300-DPI report generation.
 | Docker Compose | v2.20 or newer (`docker compose`, not legacy `docker-compose`) |
 
 The worker image is built from `maven:3.9.6-eclipse-temurin-17` and runs on
-`eclipse-temurin:17-jre-jammy` using a direct `ENTRYPOINT ["java", "-jar", "/app/app.jar"]`
-(configured via `JAVA_TOOL_OPTIONS`). The public gateway runs a single declarative container
+`eclipse-temurin:17-jre-jammy` using a direct JSON-exec `ENTRYPOINT` with the official Hazelcast
+Java 17 `--add-modules`/`--add-exports`/`--add-opens` flags (plus heap/encoding via
+`JAVA_TOOL_OPTIONS`). The public gateway runs a single declarative container
 using `consul-template -exec="nginx -g 'daemon off;'" -exec-reload-signal=SIGHUP` with
 `CONSUL_HTTP_ADDR`.
 
@@ -229,10 +230,12 @@ java -jar devops/automation/target/devops-automation.jar benchmark \
 
 Defaults use realistic 400-word deterministic books with exact real postings counted via
 `BodyTokenizer`, fixed-batch incremental updates at each growth tier, clean per-document
-freshness probes, search-equivalence verification, concurrent time-based warm-up, sustained
-60-second windows repeated 3 times (mean ± stddev and 95 % CI), full host/JVM/commit metadata,
-and concurrent resource telemetry across every phase (optionally including `--remote-docker-urls`
-for multi-host telemetry).
+freshness probes, multi-term search equivalence verification saved to
+`expected_query_results.json`, concurrent time-based warm-up across a varied frequent/medium/rare
+query set (`--search-queries`), sustained 60-second windows repeated 3 times (mean ± stddev and
+95 % CI), full host/JVM/commit metadata, and concurrent resource telemetry across every phase
+(supporting both `--remote-docker-urls` and per-host `resource-sampler --host-label nodeN` merged
+automatically by `report`).
 
 ### (e) Controlled chaos experiment (1, 2, or 3 simultaneous nodes)
 
@@ -277,7 +280,8 @@ measured laboratory results).
 | Search scaling & concurrency curves | `benchmark.json`, `search-aggregated.csv` | `fig_scaling_throughput_latency.png` |
 | Index throughput & clean freshness | `benchmark.json`, `ingestion-indexing.csv`, `freshness.csv` | `fig_indexing_and_freshness.png`, `table_benchmark_comparison.tex` |
 | Fixed-batch incremental cost | `benchmark.json`, `incremental-indexing.csv` | `fig_incremental_indexing_cost.png`, `table_incremental_indexing.tex` |
-| Resource footprint by config | `benchmark.json`, `resources.csv` | `fig_resource_footprint.png` |
+| Resource footprint by config | `benchmark.json`, `resources.csv`, `resources-*.csv` | `fig_resource_footprint.png` |
+| Search equivalence | `benchmark.json`, `expected_query_results.json` | Validated by `report --strict-pairing` |
 | Failure timeline | `chaos.json`, `chaos-traffic.csv`, `chaos-cluster-diagnostics.json` | `fig_chaos_timeline.png` |
 | Availability and integrity | `chaos.json`, `chaos-availability.csv`, `chaos-integrity.csv` | `table_chaos_integrity.tex` |
 

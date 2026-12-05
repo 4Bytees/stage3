@@ -46,6 +46,30 @@ java -jar devops/monitor/target/devops-monitor.jar cluster-watch --workers http:
 java -jar devops/monitor/target/devops-monitor.jar resource-sampler --containers stage3-worker-1,stage3-consul,stage3-gateway,stage3-activemq --duration-seconds 30
 ```
 
+### Multi-host resource sampling without opening Docker TCP `:2375`
+
+In laboratory environments where remote Docker Engine TCP port `2375` is closed, run
+`resource-sampler` locally on each physical host (`node2`, `node3`, `node4`) during the benchmark
+or chaos window with the same `--run-id`, `--design`, and `--scaling-configuration`, passing
+`--host-label`:
+
+```text
+# On node2 (writes results/runs/<run_id>/resources-node2.csv)
+java -jar devops/monitor/target/devops-monitor.jar resource-sampler \
+  --containers design-a-worker-1 \
+  --host-label node2 \
+  --run-id <run_id> \
+  --design design-a \
+  --scaling-configuration 4n \
+  --duration-seconds 300
+```
+
+Repeat with `--host-label node3` on `node3` and `--host-label node4` on `node4`. Each CSV records
+`cpu_percent`, `mem_working_set_mib`, `net_in_bytes` (RX), `net_out_bytes` (TX), and block I/O per
+host and container. Copy `resources-node2.csv`, `resources-node3.csv`, and `resources-node4.csv`
+into `results/runs/<run_id>/` on the report host; `RunLoader` automatically merges and deduplicates
+`resources.csv` + `resources-*.csv` when generating `fig_resource_footprint.png`.
+
 ## 4. Deterministic realistic corpus and comparative benchmarks
 
 Start the Java deterministic corpus server on a host reachable by crawler workers:
@@ -76,21 +100,33 @@ java -jar devops/automation/target/devops-automation.jar benchmark \
   --warmup-seconds 10 \
   --duration-seconds 60 \
   --repetitions 3 \
-  --containers stage3-worker-1,stage3-consul,stage3-gateway,stage3-activemq
+  --host-label node1 \
+  --containers design-a-worker-1,design-a-consul-1,design-a-gateway-1,design-a-activemq-1
 ```
 
-Optional multi-host container telemetry can be added via
-`--remote-docker-urls http://192.168.1.102:2375,http://192.168.1.103:2375`.
+By default, `benchmark` rotates a deterministic set of 10 frequent, medium, and rare terms from
+`DeterministicCorpusGenerator` across search threads so Design B exercises multiple Hazelcast
+partitions and Design A avoids single-term SQLite page-cache bias. You can override the query set
+with `--search-queries <t1,t2,...>` (or `--search-query <term>` for single-term compatibility).
+Optional remote Docker Engine telemetry remains supported via
+`--remote-docker-urls http://192.168.1.102:2375,http://192.168.1.103:2375`, or use per-host
+`resource-sampler --host-label nodeN` as shown in Section 3.
 
 What is measured and recorded in `results/runs/<run_id>/`:
 - `benchmark.json` — environment metadata (OS, CPU cores, RAM, Java version, Git commit), exact
-  parameters, search-equivalence check, all series, and aggregated 95 % confidence intervals.
+  parameters (including `search_queries`), search-equivalence check summary, all series, and
+  aggregated 95 % confidence intervals.
+- `expected_query_results.json` — full paginated equivalence verification (`query`, `http_status`,
+  `total`, sorted `book_ids`, `duplicate_ids`) across all benchmark terms and ground-truth ID probes;
+  validated automatically across paired Design A vs Design B runs by `report --strict-pairing`.
 - `ingestion-indexing.csv` — cumulative tier throughput with real postings and real `index_size_MB`.
 - `incremental-indexing.csv` — fixed-batch incremental update cost as index size grows.
 - `freshness.csv` — clean per-document freshness from commit/update to first `/search` visibility.
-- `search-summary.csv`, `search-aggregated.csv`, `search-load.csv` — sustained windows, concurrent
-  warm-up stats, per-repetition percentiles, and multi-repetition mean ± stddev / 95 % CI.
-- `resources.csv` — concurrent CPU, memory, network, and block I/O tagged by phase across all steps.
+- `search-summary.csv`, `search-aggregated.csv`, `search-load.csv` — sustained multi-term windows
+  (with per-request `query`), concurrent warm-up stats, per-repetition percentiles, and
+  multi-repetition mean ± stddev / 95 % CI.
+- `resources.csv` (or `resources-<host-label>.csv`) — concurrent CPU, memory, network RX/TX bytes,
+  and block I/O tagged by phase and host across all steps.
 
 ## 5. Controlled parallel chaos experiment (1, 2, or 3 simultaneous nodes)
 
