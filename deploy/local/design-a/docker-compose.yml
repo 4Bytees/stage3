@@ -42,6 +42,14 @@ services:
       CONSUL_HTTP_ADDR: consul:8500
     ports: ["7000:80"]
 
+  webapp:
+    profiles: ["ui"]
+    build:
+      context: ../../..
+      dockerfile: webapp/Dockerfile
+    depends_on: [gateway]
+    ports: ["3000:80"]
+
   activemq:
     image: apache/activemq-classic:5.18.3
     ports: ["8161:8161"]

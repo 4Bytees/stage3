@@ -48,6 +48,9 @@ mvn clean package
 - `devops/automation` — `corpus-server`, `seed`, `benchmark`, `chaos`, and pure-Java `report` CLI.
 - `devops/integration-test` — `e2e-smoke`, `verify-workers-roles`, `verify-discovery` CLI + Maven
   profile `-P integration-tests` (`maven-failsafe-plugin`).
+- `webapp` — React 18 + strict TypeScript + Vite + Tailwind CSS public search UI and live
+  observability console (opt-in Compose profile `ui` on `http://localhost:3000`; strict `/api/*`
+  allowlist proxied only to `gateway:80`). See [`webapp/README.md`](webapp/README.md).
 
 ## Architecture
 
@@ -136,6 +139,19 @@ starting the cluster.
 7. Start the deterministic corpus fixture on a host reachable by crawler workers:
    `java -jar devops/automation/target/devops-automation.jar corpus-server --bind 0.0.0.0 --port 8090 --words-per-book 400 --vocab-size 2000`.
    Configure worker `GUTENBERG_URL_TEMPLATE` as `http://<fixture-host>:8090/%d`.
+
+## Optional Webapp UI (`--profile ui`)
+
+The `webapp` service uses Docker Compose `profiles: ["ui"]` in both local and `node1` Compose
+files so default runs (`docker compose up -d`) exclude the UI container and keep benchmark and
+chaos resource footprints clean. To launch the public search UI and live telemetry console on port
+`3000`:
+
+```text
+docker compose --profile ui up -d --build
+```
+
+For multi-host `node1`, pass the same `--profile ui` flag alongside `--env-file .env.node1.example -f docker-compose.node1.yml`. See [`webapp/README.md`](webapp/README.md) for local Vite development, strict `/api` allowlist details, and Vitest verification.
 
 ## Reproducible verification and experiments
 
