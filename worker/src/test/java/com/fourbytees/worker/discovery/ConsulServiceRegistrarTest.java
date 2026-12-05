@@ -46,7 +46,8 @@ class ConsulServiceRegistrarTest {
             Map<String, Object> check = (Map<String, Object>) payload.get("Check");
             assertEquals("http://10.0.0.7:7000/ready", check.get("HTTP"));
             assertEquals("2s", check.get("Interval"));
-            assertEquals("10s", check.get("DeregisterCriticalServiceAfter"));
+            assertEquals("1s", check.get("Timeout"));
+            assertEquals("5m", check.get("DeregisterCriticalServiceAfter"));
 
             Request deregistration = requests.get(1);
             assertEquals("PUT", deregistration.method());

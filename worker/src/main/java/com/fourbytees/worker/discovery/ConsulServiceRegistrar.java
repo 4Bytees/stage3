@@ -56,7 +56,8 @@ public final class ConsulServiceRegistrar {
         Map<String, Object> check = new LinkedHashMap<>();
         check.put("HTTP", "http://" + advertiseHost + ":" + advertisePort + "/ready");
         check.put("Interval", "2s");
-        check.put("DeregisterCriticalServiceAfter", "10s");
+        check.put("Timeout", "1s");
+        check.put("DeregisterCriticalServiceAfter", "5m");
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("Name", serviceName);

@@ -5,7 +5,10 @@ import com.fourbytees.common.role.Role;
 import com.fourbytees.common.spi.KeyValueStore;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -110,5 +113,47 @@ public class RoleManagerTest {
     @Test
     void parseHandlesWhitespaceAndCase() {
         assertEquals(Set.of("crawl", "index"), RoleManager.parse(" Crawl , INDEX ,, "));
+    }
+
+    @Test
+    void isActiveDoesNotBlockWhileStatusesWaitsOnSlowBrokerCheck() throws Exception {
+        CountDownLatch enteredStatus = new CountDownLatch(1);
+        CountDownLatch releaseStatus = new CountDownLatch(1);
+        Role slowIndex = new Role() {
+            private final AtomicBoolean running = new AtomicBoolean(false);
+            @Override public String name() { return "index"; }
+            @Override public void start() { running.set(true); }
+            @Override public void stop() { running.set(false); }
+            @Override public boolean isRunning() { return running.get(); }
+            @Override public Map<String, Object> status() {
+                enteredStatus.countDown();
+                try {
+                    releaseStatus.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return Map.of("running", running.get(), "brokerReachable", false);
+            }
+        };
+
+        RoleManager concurrentManager = new RoleManager("node-1", new InMemoryCoordination().map("role-assignments"));
+        concurrentManager.register(crawl);
+        concurrentManager.register(slowIndex);
+        concurrentManager.register(search);
+        concurrentManager.setRoles(Set.of("search"));
+
+        Thread statusCaller = new Thread(concurrentManager::statuses, "status-caller");
+        statusCaller.start();
+        try {
+            assertTrue(enteredStatus.await(2, TimeUnit.SECONDS), "statuses() should invoke slowIndex.status()");
+            long t0 = System.nanoTime();
+            assertTrue(concurrentManager.isActive("search"));
+            assertEquals(Set.of("search"), concurrentManager.activeRoles());
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(elapsedMs < 500, "isActive()/activeRoles() must not block on statuses(), took " + elapsedMs + "ms");
+        } finally {
+            releaseStatus.countDown();
+            statusCaller.join(2_000);
+        }
     }
 }
